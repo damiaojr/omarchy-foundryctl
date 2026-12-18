@@ -209,6 +209,9 @@ describe("CLI <-> QML live subprocess contract (isolated temp XDG)", () => {
     assert.equal(parsed.server.activeWorld, "")
     assert.equal(parsed.server.activeUsers, null)
     assert.equal(parsed.server.foundryVersion, "")
+    assert.equal(parsed.server.memoryMb, null)
+    assert.equal(parsed.server.memoryLimitMb, null)
+    assert.equal(parsed.server.cpuPercent, null)
     assert.equal(parsed.server.error, "")
 
     assert.equal(parsed.tunnel.enabled, true)
@@ -222,12 +225,17 @@ describe("CLI <-> QML live subprocess contract (isolated temp XDG)", () => {
     assert.equal(parsed.watchdog.managedBy, "none")
     assert.equal(parsed.watchdog.restartCount, 0)
     assert.equal(parsed.watchdog.escalationEnabled, false)
+    assert.equal(parsed.watchdog.activeIncident, "")
     assert.equal(parsed.watchdog.lastIncident, "")
+    assert.equal(parsed.watchdog.lastIncidentAt, "")
+    assert.equal(parsed.watchdog.lastIncidentResolvedAt, "")
 
     assert.equal(parsed.agent.active, false)
     assert.equal(parsed.agent.pid, 0)
     assert.equal(parsed.agent.escalationEnabled, false)
     assert.equal(parsed.agent.lastDiagnosisSummary, "")
+    assert.equal(parsed.agent.lastDiagnosisStatus, null)
+    assert.deepEqual(Array.from(parsed.agent.lastDiagnosisActions), [])
 
     assert.equal(parsed.backups.count, 0)
     assert.equal(parsed.backups.lastBackupAt, "")
@@ -303,7 +311,10 @@ describe("CLI <-> QML live subprocess contract (isolated temp XDG)", () => {
     assert.equal(raw.restart_count, 0)
     assert.equal(raw.last_check_at, null)
     assert.equal(raw.escalation_enabled, false)
+    assert.equal(raw.active_incident, null)
     assert.equal(raw.last_incident, null)
+    assert.equal(raw.last_incident_at, null)
+    assert.equal(raw.last_incident_resolved_at, null)
 
     const parsed = Sanitize.parseActionJson(res.stdout)
     assert.equal(parsed.hasJson, true)
@@ -323,6 +334,8 @@ describe("CLI <-> QML live subprocess contract (isolated temp XDG)", () => {
     assert.equal(raw.escalation_enabled, false)
     assert.equal(raw.last_diagnosis_at, null)
     assert.equal(raw.last_diagnosis_summary, null)
+    assert.equal(raw.last_diagnosis_status, null)
+    assert.deepEqual(raw.last_diagnosis_actions, [])
 
     const parsed = Sanitize.parseActionJson(res.stdout)
     assert.equal(parsed.hasJson, true)
@@ -397,6 +410,9 @@ payload = StatusPayload(
         active_world="Curse of Strahd",
         active_users=4,
         foundry_version="12.331",
+        memory_mb=1380.5,
+        memory_limit_mb=1536.0,
+        cpu_percent=18.4,
         error=None,
     ),
     tunnel=TunnelStatus(
@@ -413,7 +429,10 @@ payload = StatusPayload(
         restart_count=1,
         last_check_at="2026-12-18T03:44:50Z",
         escalation_enabled=True,
-        last_incident=None,
+        active_incident=None,
+        last_incident="Server health probe returned HTTP 503 during boot",
+        last_incident_at="2026-12-18T03:00:10Z",
+        last_incident_resolved_at="2026-12-18T03:00:45Z",
     ),
     agent=AgentStatus(
         active=True,
@@ -423,6 +442,8 @@ payload = StatusPayload(
         escalation_enabled=True,
         last_diagnosis_at="2026-12-18T03:30:00Z",
         last_diagnosis_summary="All checks healthy.",
+        last_diagnosis_status="healthy",
+        last_diagnosis_actions=["Keep watchdog enabled", "Run backup before next session"],
     ),
     backups=BackupsSummary(
         count=3,
@@ -453,6 +474,9 @@ print(payload.model_dump_json())
     assert.equal(parsed.server.activeWorld, "Curse of Strahd")
     assert.equal(parsed.server.activeUsers, 4)
     assert.equal(parsed.server.foundryVersion, "12.331")
+    assert.equal(parsed.server.memoryMb, 1380.5)
+    assert.equal(parsed.server.memoryLimitMb, 1536)
+    assert.equal(parsed.server.cpuPercent, 18.4)
     assert.equal(parsed.server.error, "")
 
     assert.equal(parsed.tunnel.enabled, true)
@@ -467,7 +491,10 @@ print(payload.model_dump_json())
     assert.equal(parsed.watchdog.restartCount, 1)
     assert.equal(parsed.watchdog.lastCheckAt, "2026-12-18T03:44:50Z")
     assert.equal(parsed.watchdog.escalationEnabled, true)
-    assert.equal(parsed.watchdog.lastIncident, "")
+    assert.equal(parsed.watchdog.activeIncident, "")
+    assert.equal(parsed.watchdog.lastIncident, "Server health probe returned HTTP 503 during boot")
+    assert.equal(parsed.watchdog.lastIncidentAt, "2026-12-18T03:00:10Z")
+    assert.equal(parsed.watchdog.lastIncidentResolvedAt, "2026-12-18T03:00:45Z")
 
     assert.equal(parsed.agent.active, true)
     assert.equal(parsed.agent.pid, 5151)
@@ -476,6 +503,11 @@ print(payload.model_dump_json())
     assert.equal(parsed.agent.escalationEnabled, true)
     assert.equal(parsed.agent.lastDiagnosisAt, "2026-12-18T03:30:00Z")
     assert.equal(parsed.agent.lastDiagnosisSummary, "All checks healthy.")
+    assert.equal(parsed.agent.lastDiagnosisStatus, "healthy")
+    assert.deepEqual(Array.from(parsed.agent.lastDiagnosisActions), [
+      "Keep watchdog enabled",
+      "Run backup before next session"
+    ])
 
     assert.equal(parsed.backups.count, 3)
     assert.equal(parsed.backups.lastBackupAt, "2026-12-18T01:00:00Z")
@@ -491,7 +523,7 @@ print(payload.model_dump_json())
   test("degraded + server.error + tunnel.error + watchdog.last_incident aligns with parseStatusJson & extractStartProblem", { skip: PY_SKIP }, () => {
     const jsonOut = runPython(
       `
-from foundryctl.models import ServerStatus, StatusPayload, TunnelStatus, WatchdogStatus
+from foundryctl.models import AgentStatus, ServerStatus, StatusPayload, TunnelStatus, WatchdogStatus
 payload = StatusPayload(
     schema_version=1,
     updated_at="2026-12-18T03:46:00Z",
@@ -517,7 +549,17 @@ payload = StatusPayload(
         restart_count=2,
         last_check_at="2026-12-18T03:45:55Z",
         escalation_enabled=True,
+        active_incident="Server health probe failed 3 times",
         last_incident="Server health probe failed 3 times",
+        last_incident_at="2026-12-18T03:45:55Z",
+        last_incident_resolved_at=None,
+    ),
+    agent=AgentStatus(
+        active=False,
+        last_diagnosis_at="2026-12-18T03:45:58Z",
+        last_diagnosis_summary="Server returned 503 and quick tunnel hit rate limit.",
+        last_diagnosis_status="degraded",
+        last_diagnosis_actions=["Inspect server logs", "Switch to named tunnel"],
     ),
     credentials_configured=True,
 )
@@ -539,7 +581,12 @@ print(payload.model_dump_json())
     assert.equal(parsed.watchdog.running, true)
     assert.equal(parsed.watchdog.managedBy, "systemd")
     assert.equal(parsed.watchdog.restartCount, 2)
+    assert.equal(parsed.watchdog.activeIncident, "Server health probe failed 3 times")
     assert.equal(parsed.watchdog.lastIncident, "Server health probe failed 3 times")
+    assert.equal(parsed.watchdog.lastIncidentAt, "2026-12-18T03:45:55Z")
+    assert.equal(parsed.watchdog.lastIncidentResolvedAt, "")
+    assert.equal(parsed.agent.lastDiagnosisStatus, "degraded")
+    assert.deepEqual(Array.from(parsed.agent.lastDiagnosisActions), ["Inspect server logs", "Switch to named tunnel"])
 
     const actionParsed = Sanitize.parseActionJson(jsonOut)
     const problem = Sanitize.extractStartProblem(actionParsed)
@@ -609,6 +656,9 @@ print(payload.model_dump_json())
     assert.equal(parsed.server.uptimeSeconds, 12)
     assert.equal(parsed.server.activeWorld, "")
     assert.equal(parsed.server.activeUsers, null)
+    assert.equal(parsed.server.memoryMb, null)
+    assert.equal(parsed.server.memoryLimitMb, null)
+    assert.equal(parsed.server.cpuPercent, null)
     assert.equal(parsed.tunnel.state, "starting")
     assert.equal(parsed.tunnel.publicUrl, "")
     assert.equal(Sanitize.extractStartProblem(Sanitize.parseActionJson(jsonOut)), null)
@@ -619,8 +669,13 @@ print(payload.model_dump_json())
       runPython(
         `
 import json
-from typing import get_args
-from foundryctl.models import ServerStatus, StatusPayload, TunnelStatus, WatchdogStatus
+from typing import Literal, get_args, get_origin
+from foundryctl.models import AgentStatus, ServerStatus, StatusPayload, TunnelStatus, WatchdogStatus
+
+diag_status_vals = []
+for arg in get_args(AgentStatus.model_fields["last_diagnosis_status"].annotation):
+    if get_origin(arg) is Literal:
+        diag_status_vals.extend(get_args(arg))
 
 data = {
     "overall": [
@@ -642,6 +697,10 @@ data = {
     "watchdog_managed_by": [
         (val, StatusPayload(updated_at="2026-12-18T03:47:00Z", watchdog=WatchdogStatus(managed_by=val)).model_dump_json())
         for val in get_args(WatchdogStatus.model_fields["managed_by"].annotation)
+    ],
+    "agent_last_diagnosis_status": [
+        (val, StatusPayload(updated_at="2026-12-18T03:47:00Z", agent=AgentStatus(last_diagnosis_status=val)).model_dump_json())
+        for val in diag_status_vals
     ],
 }
 print(json.dumps(data))
@@ -670,6 +729,11 @@ print(json.dumps(data))
     for (const [val, jsonStr] of enumPayload.watchdog_managed_by) {
       const got = Sanitize.parseStatusJson(jsonStr).watchdog.managedBy
       if (got !== val) mismatches.push(`watchdog.managed_by: expected ${val}, got ${got}`)
+    }
+    assert.ok(enumPayload.agent_last_diagnosis_status.length === 4)
+    for (const [val, jsonStr] of enumPayload.agent_last_diagnosis_status) {
+      const got = Sanitize.parseStatusJson(jsonStr).agent.lastDiagnosisStatus
+      if (got !== val) mismatches.push(`agent.last_diagnosis_status: expected ${val}, got ${got}`)
     }
     assert.deepEqual(
       mismatches,

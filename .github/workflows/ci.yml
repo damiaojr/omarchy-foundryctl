@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run unit and contract tests
+        run: node --test tests/*.mjs
+
+      - name: Validate manifest.json and i18n key parity
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            assert.equal(manifest.schemaVersion, 1);
+            assert.equal(manifest.id, "anansi.foundryctl");
+            assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+            assert.ok(Array.isArray(manifest.kinds) && manifest.kinds.includes("bar-widget"));
+            assert.ok(fs.existsSync(manifest.entryPoints.barWidget), "Missing barWidget entry point");
+
+            const locales = ["en", "pt-BR", "da"];
+            const catalogs = Object.fromEntries(
+              locales.map((loc) => [loc, JSON.parse(fs.readFileSync(`i18n/${loc}.json`, "utf8"))])
+            );
+            const baseKeys = Object.keys(catalogs.en).sort();
+            for (const loc of locales) {
+              assert.deepEqual(Object.keys(catalogs[loc]).sort(), baseKeys, `Key mismatch in i18n/${loc}.json`);
+            }
+            console.log(`Validated manifest.json (v${manifest.version}) and ${baseKeys.length} i18n keys across ${locales.join(", ")}`);
+          '
+
+      - name: Check shell script syntax
+        run: bash -n install-plugin.sh uninstall-plugin.sh

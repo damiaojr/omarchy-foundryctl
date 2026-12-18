@@ -29,6 +29,9 @@ BarWidget {
   property string activeWorld: ""
   property int activeUsers: -1
   property string foundryVersion: ""
+  property var memoryMb: null
+  property var memoryLimitMb: null
+  property var cpuPercent: null
   property int uptimeSeconds: 0
   property string localUrl: "http://127.0.0.1:30000"
   property string serverError: ""
@@ -39,10 +42,15 @@ BarWidget {
   property string tunnelError: ""
   property bool watchdogRunning: false
   property int watchdogRestarts: 0
+  property string activeIncident: ""
   property string lastIncident: ""
+  property string lastIncidentAt: ""
+  property string lastIncidentResolvedAt: ""
   property bool agentActive: false
   property bool agentEscalation: false
   property string lastDiagnosis: ""
+  property string lastDiagnosisStatus: ""
+  property var lastDiagnosisActions: []
   property int backupCount: 0
   property string lastBackupAt: ""
   property bool credentialsConfigured: false
@@ -75,13 +83,34 @@ BarWidget {
     || root.overallStatus === "degraded"
     || root.serverStatus === "running"
   readonly property bool tunnelDisabled: !root.tunnelEnabled || root.tunnelMode === "none"
+  readonly property bool highMemoryWarning: (root.overallStatus === "running"
+      || root.overallStatus === "degraded"
+      || root.serverStatus === "running")
+    && root.memoryMb !== null
+    && root.memoryLimitMb !== null
+    && typeof root.memoryMb === "number"
+    && typeof root.memoryLimitMb === "number"
+    && isFinite(root.memoryMb)
+    && isFinite(root.memoryLimitMb)
+    && root.memoryLimitMb > 0
+    && (root.memoryMb / root.memoryLimitMb) >= 0.85
+  readonly property string highMemoryText: {
+    if (!root.highMemoryWarning) return ""
+    return Sanitize.formatTemplate(
+      strings.t("server.highMemory"),
+      [
+        Commons.I18n.formatNumber(Math.round(root.memoryMb), 0),
+        Commons.I18n.formatNumber(Math.round(root.memoryLimitMb), 0)
+      ]
+    )
+  }
   readonly property bool hasProblem: root.overallStatus === "degraded"
     || root.overallStatus === "error"
     || root.tunnelStatus === "degraded"
     || root.tunnelStatus === "error"
     || root.serverError !== ""
     || root.tunnelError !== ""
-    || root.lastIncident !== ""
+    || root.activeIncident !== ""
 
   readonly property string safePublicUrl: Sanitize.sanitizeUrl(root.publicUrl)
   readonly property string safeLocalUrl: Sanitize.sanitizeUrl(root.localUrl)
@@ -127,6 +156,18 @@ BarWidget {
   readonly property color problemAccent: (root.overallStatus === "error" || root.serverError !== "")
     ? Commons.Color.urgent
     : Commons.Color.warning
+
+  readonly property color diagnosisAccent: {
+    if (root.lastDiagnosisStatus === "critical") return Commons.Color.urgent
+    if (root.lastDiagnosisStatus === "degraded") return Commons.Color.warning
+    if (root.lastDiagnosisStatus === "healthy") return Commons.Color.accent
+    if (root.lastDiagnosisStatus === "unknown") return Commons.Color.muted
+    return Commons.Color.accent
+  }
+
+  readonly property string diagnosisStatusLabel: root.lastDiagnosisStatus !== ""
+    ? strings.t("diagnosis.status." + root.lastDiagnosisStatus, strings.t("diagnosis.status.unknown"))
+    : ""
 
   readonly property string overallLabel: strings.t("status." + root.overallStatus, strings.t("status.stopped"))
 
@@ -380,6 +421,9 @@ BarWidget {
     activeWorld = parsed.server.activeWorld
     activeUsers = parsed.server.activeUsers !== null ? parsed.server.activeUsers : -1
     foundryVersion = parsed.server.foundryVersion
+    memoryMb = parsed.server.memoryMb
+    memoryLimitMb = parsed.server.memoryLimitMb
+    cpuPercent = parsed.server.cpuPercent
     uptimeSeconds = parsed.server.uptimeSeconds
     localUrl = parsed.server.localUrl
     serverError = parsed.server.error
@@ -390,10 +434,15 @@ BarWidget {
     tunnelError = parsed.tunnel.error
     watchdogRunning = parsed.watchdog.running
     watchdogRestarts = parsed.watchdog.restartCount
+    activeIncident = parsed.watchdog.activeIncident
     lastIncident = parsed.watchdog.lastIncident
+    lastIncidentAt = parsed.watchdog.lastIncidentAt
+    lastIncidentResolvedAt = parsed.watchdog.lastIncidentResolvedAt
     agentActive = parsed.agent.active
     agentEscalation = parsed.agent.escalationEnabled
     lastDiagnosis = parsed.agent.lastDiagnosisSummary
+    lastDiagnosisStatus = parsed.agent.lastDiagnosisStatus || ""
+    lastDiagnosisActions = parsed.agent.lastDiagnosisActions
     if (lastDiagnosis === "") {
       diagnosisExpanded = false
     }
@@ -598,6 +647,8 @@ BarWidget {
     } else if (op === "diagnose") {
       if (parsed.diagnosisSummary !== "") {
         root.lastDiagnosis = parsed.diagnosisSummary
+        root.lastDiagnosisStatus = parsed.diagnosisStatus || ""
+        root.lastDiagnosisActions = parsed.diagnosisActions
         root.diagnosisExpanded = true
       }
       setBannerKey("success", "banner.diagnosed", {})
@@ -1167,6 +1218,48 @@ BarWidget {
               }
             }
 
+            // High-memory warning pill when server memory >= 85% of container limit
+            BorderSurface {
+              id: highMemoryPill
+              visible: root.highMemoryWarning
+              width: parent.width
+              implicitHeight: highMemoryRow.implicitHeight + Style.space(10)
+              height: implicitHeight
+              radius: Style.cornerRadius
+              color: Util.alpha(Commons.Color.warning, 0.14)
+              borderSpec: Border.controlSpec("normal", Commons.Color.warning, Commons.Color.warning)
+
+              Row {
+                id: highMemoryRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                spacing: Style.space(6)
+
+                PlainText {
+                  id: highMemoryIcon
+                  text: "󰍛"
+                  font.pixelSize: Style.font.bodySmall
+                  color: Commons.Color.warning
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  width: Math.max(0, highMemoryRow.width - highMemoryIcon.implicitWidth - highMemoryRow.spacing)
+                  text: root.highMemoryText
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  color: Commons.Color.warning
+                  horizontalAlignment: root.leadingAlign
+                  wrapMode: Text.Wrap
+                  elide: Text.ElideNone
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+            }
+
             // Contextual setup hint when credentials are not configured
             BorderSurface {
               visible: !root.credentialsConfigured && !root.serverActive
@@ -1258,9 +1351,9 @@ BarWidget {
                 }
 
                 PlainText {
-                  visible: root.lastIncident !== ""
+                  visible: root.activeIncident !== ""
                   width: parent.width
-                  text: Sanitize.formatTemplate(strings.t("error.incidentDetail"), [root.lastIncident])
+                  text: Sanitize.formatTemplate(strings.t("error.incidentDetail"), [root.activeIncident])
                   font.pixelSize: Style.font.caption
                   color: root.popupMutedText
                   horizontalAlignment: root.leadingAlign
@@ -1317,13 +1410,13 @@ BarWidget {
               id: diagnosisCard
               visible: root.lastDiagnosis !== ""
               width: parent.width
-              implicitHeight: diagCol.implicitHeight + Style.space(10)
+              implicitHeight: diagCol.implicitHeight + Style.space(12)
               height: implicitHeight
               radius: Style.cornerRadius
               color: diagMouse.containsMouse
-                ? Util.alpha(Commons.Color.accent, 0.18)
-                : Util.alpha(Commons.Color.accent, 0.12)
-              borderSpec: Border.controlSpec("normal", Commons.Color.accent, Commons.Color.accent)
+                ? Util.alpha(root.diagnosisAccent, 0.18)
+                : Util.alpha(root.diagnosisAccent, 0.12)
+              borderSpec: Border.controlSpec("normal", root.diagnosisAccent, root.diagnosisAccent)
 
               Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
@@ -1338,19 +1431,86 @@ BarWidget {
 
                 Item {
                   width: parent.width
-                  implicitHeight: diagText.implicitHeight
+                  implicitHeight: diagHeaderSummaryCol.implicitHeight
                   height: implicitHeight
 
-                  PlainText {
-                    id: diagText
+                  Column {
+                    id: diagHeaderSummaryCol
                     width: parent.width
-                    text: Sanitize.sanitizeText(root.lastDiagnosis, Sanitize.MAX_TEXT_LEN)
-                    font.pixelSize: Style.font.caption
-                    color: root.popupText
-                    horizontalAlignment: root.leadingAlign
-                    wrapMode: Text.Wrap
-                    elide: root.diagnosisExpanded ? Text.ElideNone : Text.ElideRight
-                    maximumLineCount: root.diagnosisExpanded ? 12 : 2
+                    spacing: Style.space(4)
+
+                    Row {
+                      id: diagHeaderRow
+                      width: parent.width
+                      spacing: Style.space(6)
+
+                      Rectangle {
+                        id: diagStatusDot
+                        width: Style.space(7)
+                        height: Style.space(7)
+                        radius: width / 2
+                        color: root.diagnosisAccent
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      PlainText {
+                        id: diagTitleText
+                        text: strings.t("diagnosis.title")
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        color: root.popupMutedText
+                        horizontalAlignment: root.leadingAlign
+                        width: Math.max(
+                          0,
+                          diagHeaderRow.width
+                            - diagStatusDot.width
+                            - (diagStatusPill.visible ? (diagStatusPill.implicitWidth + diagHeaderRow.spacing) : 0)
+                            - diagChevron.implicitWidth
+                            - diagHeaderRow.spacing * 2
+                        )
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      BorderSurface {
+                        id: diagStatusPill
+                        visible: root.diagnosisStatusLabel !== ""
+                        implicitWidth: diagStatusPillText.implicitWidth + Style.space(10)
+                        implicitHeight: diagStatusPillText.implicitHeight + Style.space(2)
+                        radius: Style.cornerRadius > 0 ? implicitHeight / 2 : 0
+                        color: Util.alpha(root.diagnosisAccent, 0.18)
+                        borderSpec: Border.controlSpec("normal", root.diagnosisAccent, root.diagnosisAccent)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        PlainText {
+                          id: diagStatusPillText
+                          anchors.centerIn: parent
+                          text: root.diagnosisStatusLabel
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                          color: root.diagnosisAccent
+                        }
+                      }
+
+                      PlainText {
+                        id: diagChevron
+                        text: root.diagnosisExpanded ? "󰅃" : "󰅀"
+                        font.pixelSize: Style.font.caption
+                        color: root.popupMutedText
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    PlainText {
+                      id: diagText
+                      width: parent.width
+                      text: Sanitize.sanitizeText(root.lastDiagnosis, Sanitize.MAX_DIAGNOSIS_SUMMARY_LEN)
+                      font.pixelSize: Style.font.caption
+                      color: root.popupText
+                      horizontalAlignment: root.leadingAlign
+                      wrapMode: Text.Wrap
+                      elide: root.diagnosisExpanded ? Text.ElideNone : Text.ElideRight
+                      maximumLineCount: root.diagnosisExpanded ? 12 : 2
+                    }
                   }
 
                   MouseArea {
@@ -1367,6 +1527,40 @@ BarWidget {
                   }
                 }
 
+                Column {
+                  id: diagActionsCol
+                  visible: root.diagnosisExpanded && root.lastDiagnosisActions.length > 0
+                  width: parent.width
+                  spacing: Style.space(3)
+
+                  PlainText {
+                    width: parent.width
+                    text: strings.t("diagnosis.actionsHeader")
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    color: root.popupMutedText
+                    horizontalAlignment: root.leadingAlign
+                  }
+
+                  Repeater {
+                    model: root.lastDiagnosisActions
+
+                    delegate: PlainText {
+                      required property string modelData
+                      width: diagActionsCol.width
+                      text: Sanitize.formatTemplate(
+                        strings.t("diagnosis.actionItem"),
+                        [Sanitize.sanitizeText(modelData, Sanitize.MAX_DIAGNOSIS_ACTION_LEN)]
+                      )
+                      font.pixelSize: Style.font.caption
+                      color: root.popupText
+                      horizontalAlignment: root.leadingAlign
+                      wrapMode: Text.Wrap
+                      elide: Text.ElideNone
+                    }
+                  }
+                }
+
                 Button {
                   id: diagOpenAgentBtn
                   visible: root.diagnosisExpanded
@@ -1378,7 +1572,7 @@ BarWidget {
                   fontSize: Style.font.caption
                   iconSize: Style.font.bodySmall
                   foreground: root.popupText
-                  accent: Commons.Color.accent
+                  accent: root.diagnosisAccent
                   bordered: true
                   horizontalPadding: Style.space(6)
                   verticalPadding: Style.space(4)

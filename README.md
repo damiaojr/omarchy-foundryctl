@@ -1,18 +1,21 @@
 # Omarchy FoundryVTT Control
 
-An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`) for monitoring and controlling a local rootless Podman FoundryVTT server, Cloudflare Tunnel, watchdog daemon, and Gemini operator agent via [`foundryctl`](https://github.com/damiaojr/foundryctl).
+An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`, **v1.2.0**) for monitoring and controlling a local rootless Podman FoundryVTT server, Cloudflare Tunnel, watchdog daemon, and Gemini operator agent via [`foundryctl`](https://github.com/damiaojr/foundryctl).
 
 ![FoundryVTT Control Popup](preview.png)
 
 ## Features
 
-- **D20 tray status indicator** — Crisp Nerd Font D20 glyph that clearly distinguishes stopped (dimmed outline), running (bright solid), starting/busy (accent), and degraded/error (urgent) states.
-- **Session control `PopupCard`** — Start, stop, or restart the FoundryVTT server, toggle the local watchdog daemon, toggle or focus the Gemini operator agent terminal, copy or open the invite URL, and trigger session backups in one click.
-- **Quick right-click URL copy** — Right-click the bar icon while running to copy the active invite URL straight to your clipboard.
-- **Event-driven with zero idle polling** — Watches `$XDG_STATE_HOME/foundryctl/state.json` (default `~/.local/state/foundryctl/state.json`) via Quickshell `FileView`; background timers are completely stopped while idle and only run while the popup is open or an operation is transitioning.
-- **Theme-adaptive & RTL-ready** — Uses Omarchy's `qs.Commons` color tokens (`Commons.Color`, `Style`, `PopupCard`, `BorderSurface`) so both dark and light themes look native, with automatic RTL layout mirroring.
-- **Live translations** — Ships complete English (`en`), Brazilian Portuguese (`pt-BR`), and Danish (`da`) catalogs via `Commons.Translations`, including CLDR plural forms.
-- **Hardened UI & command safety** — Uses `PlainText.qml` (`Text.PlainText`), markup neutralization for shared tooltip sinks, strict URL validation, bounded JSON parsing, and explicit argv arrays (`Process`) with no shell interpolation.
+- **D20 tray status indicator** — Crisp Nerd Font D20 glyph that distinguishes stopped (dimmed outline), running (bright solid), starting/busy (accent), degraded/error (urgent), and clipboard copy flash (brief checkmark).
+- **Zero idle polling** — Event-driven updates via Quickshell `FileView` watching `$XDG_STATE_HOME/foundryctl/state.json` (default `~/.local/state/foundryctl/state.json`). Background timers never run while stopped or during an active CLI operation; active refresh backs off to 5s while starting and 15s while open and running.
+- **GM local Open vs. player public Copy Invite** — **Open** launches the local GM URL (`http://127.0.0.1:<port>`) directly in your browser without round-tripping through the tunnel; **Copy URL** (and right-click on the bar icon, or clicking the Tunnel row) copies the public player invite URL (or local URL when the tunnel is disabled) with a tray flash and desktop notification when the popup is closed.
+- **Live session telemetry & high-memory alert** — Displays active world, connected player count (`active_users`), and localized uptime. Monitors container `memory_mb` / `memory_limit_mb` / `cpu_percent` and surfaces a localized high-memory warning pill when running memory reaches ≥85% of the container limit.
+- **2-click destructive confirmations** — **Stop Server** and **Restart** arm a 4-second confirmation prompt (showing connected player counts when `active_users > 0`, and auto-disarming on external status transitions) before passing `--yes --json`.
+- **Active incident vs. resolved history** — Problem callouts trigger only on live errors or `active_incident`, never on resolved historical `last_incident` entries, with contextual **Diagnose** and **Logs** actions.
+- **Structured Gemini diagnosis card** — Displays the latest diagnosis severity badge (`Healthy`, `Degraded`, `Critical`, `Unknown`), collapsible summary, bounded recommended action list, and one-click **Open Gemini Agent** terminal focus.
+- **Theme-adaptive, RTL-mirrored & keyboard-accessible** — Built with Omarchy's `qs.Commons` tokens (`Commons.Color`, `Style`, `PopupCard`, `BorderSurface`, `PanelToolTip`) with smooth motion curves, automatic RTL alignment mirroring (`Commons.I18n.rightToLeft`), localized uptime/number/date formatting, `Esc` to dismiss, and full `Tab` focus traversal.
+- **Live translations** — Complete English (`en`), Brazilian Portuguese (`pt-BR`), and Danish (`da`) catalogs via `Commons.Translations` with CLDR plural forms and exact key/placeholder parity.
+- **Hardened UI & command safety** — Uses `PlainText.qml` (`Text.PlainText`), single-pass `Sanitize.formatTemplate()`, markup neutralization for tooltip/notification sinks, strict URL validation, bounded JSON parsing, monotonic `statusEpoch` race guards, and explicit argv arrays (`Process`) with no shell interpolation.
 
 ## Prerequisites
 
@@ -38,34 +41,40 @@ omarchy plugin enable anansi.foundryctl
 omarchy bar put anansi.foundryctl --section tray
 ```
 
-`install-plugin.sh` stages only the runtime plugin files (dereferencing symlinks and excluding tests/scripts), validates them with `omarchy plugin validate`, and installs them into `~/.config/omarchy/plugins/anansi.foundryctl`.
+`install-plugin.sh` stages only the runtime plugin files (dereferencing symlinks, copying `i18n/*.json` via glob, and excluding tests/scripts), validates the staged bundle with `omarchy plugin validate` before replacing `~/.config/omarchy/plugins/anansi.foundryctl`, and re-validates the installed target.
 
 ## Controls & Interactions
 
 | Interaction | Action |
 | --- | --- |
-| **Left-click bar icon** | Toggle the FoundryVTT Control popup card |
-| **Right-click bar icon** | Copy the active invite URL when running (otherwise toggle popup) |
-| **Start / Stop Server** | Run `foundryctl start --json` or `foundryctl stop --json` |
-| **Restart** | Run `foundryctl restart --json` (shown when running or degraded) |
+| **Left-click bar icon** | Toggle the FoundryVTT Control popup card (`Esc` closes, `Tab` navigates controls) |
+| **Right-click bar icon** | Copy the player invite URL when available (with tray flash + desktop notification), otherwise toggle popup |
+| **Tunnel row click** | Copy the public player invite URL (`foundryctl url --copy --json`) |
+| **Start Server** | Run `foundryctl start --json` (disabled with contextual **Setup** button when credentials are not configured) |
+| **Stop Server** *(2-click)* | First click arms confirmation (including active player count); second click runs `foundryctl stop --yes --json` |
+| **Restart** *(2-click)* | First click arms confirmation (including active player count); second click runs `foundryctl restart --yes --json` |
 | **Watchdog: On / Off** | Run `foundryctl watchdog start --json` or `foundryctl watchdog stop --json` |
 | **Agent: On / Off + Open** | Start/stop the Gemini operator agent or focus its terminal (`foundryctl agent open --json`) |
-| **Copy URL** | Copy the public tunnel URL (or local URL) via `foundryctl url --copy --json` |
-| **Open** | Open the validated invite URL via `xdg-open` |
+| **Diagnose / Logs** | Shown on active errors/incidents; run `foundryctl agent diagnose --json` or stream service logs in a terminal |
+| **Gemini Diagnosis card** | Click to expand/collapse summary, recommended actions list, and **Open Gemini Agent** shortcut |
+| **Copy URL** | Copy the player public tunnel URL (or local URL if tunnel disabled) via `foundryctl url --copy --json` |
+| **Open** | Open the validated local GM URL (`http://127.0.0.1:<port>`) in your browser via `xdg-open` |
 | **Backup** | Create a labeled session backup via `foundryctl backup create --label session --json` |
 
 ### Bar Status Indicators
 
 - **Dimmed outline D20** — Server stopped.
 - **Bright solid D20** — Server running and healthy.
-- **Accent solid D20** — Server starting or operation in progress.
+- **Accent solid D20** — Server starting or CLI operation in progress.
 - **Urgent solid D20** — Server degraded or in error state.
+- **Accent checkmark (brief)** — Invite URL copied to clipboard.
 
 ## Security & UI Safety
 
 - **Plain-text rendering**: Every plugin-owned label uses `PlainText.qml` (`textFormat: Text.PlainText`) so untrusted strings can never be interpreted as rich text or load remote resources.
-- **Markup neutralization**: All dynamic text passed to Omarchy-owned components (such as `tooltipText`) is stripped of C0/C1 control characters and Unicode bidi overrides, neutralized against `<`, `>`, and `&`, and bounded in length via `Sanitize.js`.
-- **Strict URL allowlist**: `Sanitize.sanitizeUrl()` accepts only `https://...`, `http://127.0.0.1...`, and `http://localhost...` URLs (<= 256 chars) with no whitespace, control characters, userinfo, or markup before passing to `xdg-open`.
+- **Markup neutralization**: All dynamic text passed to Omarchy-owned AutoText sinks (`tooltipText`, `PanelToolTip`, desktop notifications) is stripped of C0/C1 control characters and Unicode bidi overrides, neutralized against `<`, `>`, and `&`, and bounded in length via `Sanitize.js`.
+- **Single-pass templating**: `Sanitize.formatTemplate()` substitutes `%1`, `%2`, … in a single pass so dynamic values containing `%1`/`%2` are never re-interpolated.
+- **Strict URL allowlist**: `Sanitize.sanitizeUrl()` accepts only `https://...`, `http://127.0.0.1...`, and `http://localhost...` URLs (≤ 256 chars) with no whitespace, control characters, userinfo, or markup before passing to `xdg-open`.
 - **Argv-only execution**: Every external process runs through Quickshell `Process` with explicit argv arrays — never `sh -c` or string interpolation.
 
 ## Removal
@@ -82,10 +91,15 @@ Or if installed manually via the local script:
 
 ## Tests & Validation
 
+Run both unit tests (`tests/test_plugin.mjs`) and CLI/Pydantic schema contract tests (`tests/test_contract.mjs`), plus Omarchy plugin validation:
+
 ```bash
-node --test tests/test_plugin.mjs
+node --test tests/*.mjs
 omarchy plugin validate .
+bash -n install-plugin.sh uninstall-plugin.sh
 ```
+
+Contract tests run against an isolated temporary XDG environment (never touching live user FoundryVTT data or containers) and automatically verify 1:1 snake_case ↔ camelCase schema alignment and Literal enum parity with `foundryctl` when available on the host.
 
 ## License
 

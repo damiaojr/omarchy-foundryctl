@@ -4,6 +4,9 @@ var MAX_JSON_BYTES = 65536
 var MAX_TEXT_LEN = 160
 var MAX_TOOLTIP_LEN = 220
 var MAX_ERROR_LEN = 160
+var MAX_DIAGNOSIS_SUMMARY_LEN = 400
+var MAX_DIAGNOSIS_ACTION_LEN = 180
+var MAX_DIAGNOSIS_ACTIONS = 4
 var MAX_URL_LEN = 256
 var MAX_ID_LEN = 64
 var MAX_TIMESTAMP_LEN = 64
@@ -51,6 +54,13 @@ var MANAGED_BY_VALUES = {
   "systemd-user": true,
   pid: true,
   none: true
+}
+
+var DIAGNOSIS_STATUSES = {
+  healthy: true,
+  degraded: true,
+  critical: true,
+  unknown: true
 }
 
 function normalizeLimit(maxLen, fallback) {
@@ -207,9 +217,39 @@ function parseOptionalNonNegInt(value, maxVal) {
   return n
 }
 
+function parseOptionalNonNegNumber(value, maxVal) {
+  if (value === null || value === undefined || value === "") return null
+  if (typeof value === "boolean") return null
+  var n = Number(value)
+  if (!isFinite(n) || n < 0) return null
+  if (typeof maxVal === "number" && isFinite(maxVal) && n > maxVal) return maxVal
+  return n
+}
+
 function pickEnum(value, allowed, fallback) {
   var s = stripControlChars(value).toLowerCase()
   return allowed[s] === true ? s : fallback
+}
+
+function pickOptionalEnum(value, allowed) {
+  if (value === null || value === undefined) return null
+  var s = stripControlChars(value).toLowerCase()
+  return allowed[s] === true ? s : null
+}
+
+function sanitizeStringList(value, maxItems, maxItemLen) {
+  if (!Array.isArray(value)) return []
+  var cap = normalizeLimit(maxItems, MAX_DIAGNOSIS_ACTIONS)
+  var itemLimit = normalizeLimit(maxItemLen, MAX_DIAGNOSIS_ACTION_LEN)
+  var out = []
+  for (var i = 0; i < value.length && out.length < cap; i++) {
+    if (typeof value[i] !== "string") continue
+    var cleaned = sanitizeText(value[i], itemLimit)
+    if (cleaned !== "") {
+      out.push(cleaned)
+    }
+  }
+  return out
 }
 
 function formatUptime(seconds, units, formatNumberFn) {
@@ -298,6 +338,9 @@ function parseStatusJson(rawText) {
       activeWorld: sanitizeText(srv.active_world || "", 80),
       activeUsers: parseOptionalNonNegInt(srv.active_users, 10000),
       foundryVersion: sanitizeText(srv.foundry_version || "", 32),
+      memoryMb: parseOptionalNonNegNumber(srv.memory_mb, 1048576),
+      memoryLimitMb: parseOptionalNonNegNumber(srv.memory_limit_mb, 1048576),
+      cpuPercent: parseOptionalNonNegNumber(srv.cpu_percent, 100000),
       error: sanitizeText(srv.error || "", MAX_ERROR_LEN)
     },
     tunnel: {
@@ -314,7 +357,10 @@ function parseStatusJson(rawText) {
       restartCount: clampInt(wd.restart_count, 0, 100000, 0),
       lastCheckAt: sanitizeTimestamp(wd.last_check_at || ""),
       escalationEnabled: wd.escalation_enabled === true,
-      lastIncident: sanitizeText(wd.last_incident || "", MAX_ERROR_LEN)
+      activeIncident: sanitizeText(wd.active_incident || "", MAX_ERROR_LEN),
+      lastIncident: sanitizeText(wd.last_incident || "", MAX_ERROR_LEN),
+      lastIncidentAt: sanitizeTimestamp(wd.last_incident_at || ""),
+      lastIncidentResolvedAt: sanitizeTimestamp(wd.last_incident_resolved_at || "")
     },
     agent: {
       active: ag.active === true,
@@ -323,7 +369,9 @@ function parseStatusJson(rawText) {
       conversationId: sanitizeId(ag.conversation_id || ""),
       escalationEnabled: ag.escalation_enabled === true,
       lastDiagnosisAt: sanitizeTimestamp(ag.last_diagnosis_at || ""),
-      lastDiagnosisSummary: sanitizeText(ag.last_diagnosis_summary || "", MAX_TEXT_LEN)
+      lastDiagnosisSummary: sanitizeText(ag.last_diagnosis_summary || "", MAX_DIAGNOSIS_SUMMARY_LEN),
+      lastDiagnosisStatus: pickOptionalEnum(ag.last_diagnosis_status, DIAGNOSIS_STATUSES),
+      lastDiagnosisActions: sanitizeStringList(ag.last_diagnosis_actions, MAX_DIAGNOSIS_ACTIONS, MAX_DIAGNOSIS_ACTION_LEN)
     },
     backups: {
       count: clampInt(bk.count, 0, 100000, 0),
@@ -345,6 +393,8 @@ function parseActionJson(rawText) {
       url: "",
       backupId: "",
       diagnosisSummary: "",
+      diagnosisStatus: null,
+      diagnosisActions: [],
       status: null
     }
   }
@@ -353,7 +403,18 @@ function parseActionJson(rawText) {
   var urlCandidate = sanitizeUrl(obj.url || obj.public_url || obj.invite_url || "")
   var nestedBackupId = isPlainObject(obj.backup) ? (obj.backup.id || "") : ""
   var backupId = sanitizeId(nestedBackupId || obj.backup_id || obj.id || "")
-  var diagnosisSummary = sanitizeText(obj.summary || obj.last_diagnosis_summary || "", MAX_TEXT_LEN)
+  var diagnosisSummary = sanitizeText(obj.summary || obj.last_diagnosis_summary || "", MAX_DIAGNOSIS_SUMMARY_LEN)
+  var diagnosisStatus = pickOptionalEnum(
+    obj.last_diagnosis_status !== undefined
+      ? obj.last_diagnosis_status
+      : (typeof obj.status === "string" ? obj.status : null),
+    DIAGNOSIS_STATUSES
+  )
+  var diagnosisActions = sanitizeStringList(
+    obj.actions !== undefined ? obj.actions : obj.last_diagnosis_actions,
+    MAX_DIAGNOSIS_ACTIONS,
+    MAX_DIAGNOSIS_ACTION_LEN
+  )
   var embeddedStatus = isPlainObject(obj.status)
     ? parseStatusJson(JSON.stringify(obj.status))
     : (("overall" in obj || "server" in obj) ? parseStatusJson(rawText) : null)
@@ -366,6 +427,8 @@ function parseActionJson(rawText) {
     url: urlCandidate,
     backupId: backupId,
     diagnosisSummary: diagnosisSummary,
+    diagnosisStatus: diagnosisStatus,
+    diagnosisActions: diagnosisActions,
     status: embeddedStatus
   }
 }

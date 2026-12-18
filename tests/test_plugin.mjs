@@ -164,6 +164,9 @@ test("parseStatusJson parses canonical status schema including active_users and 
       active_world: "Curse of\nStrahd",
       active_users: 4,
       foundry_version: "12.331",
+      memory_mb: 1380.4,
+      memory_limit_mb: 1536,
+      cpu_percent: 18.7,
       error: "Minor warning\u0007 from server"
     },
     tunnel: {
@@ -180,7 +183,10 @@ test("parseStatusJson parses canonical status schema including active_users and 
       restart_count: 2,
       last_check_at: "2026-12-13T21:29:55Z",
       escalation_enabled: true,
-      last_incident: "Tunnel restarted after 3 failed probes\u0000"
+      active_incident: "Tunnel health probe failing\u0007",
+      last_incident: "Tunnel restarted after 3 failed probes\u0000",
+      last_incident_at: "2026-12-13T21:20:00Z",
+      last_incident_resolved_at: "2026-12-13T21:22:30Z"
     },
     agent: {
       active: true,
@@ -189,7 +195,12 @@ test("parseStatusJson parses canonical status schema including active_users and 
       conversation_id: "conv_1234",
       escalation_enabled: true,
       last_diagnosis_at: "2026-12-13T21:25:00Z",
-      last_diagnosis_summary: "Tunnel recovered cleanly\u0007"
+      last_diagnosis_summary: "Tunnel recovered cleanly\u0007",
+      last_diagnosis_status: "degraded",
+      last_diagnosis_actions: [
+        "Check cloudflared logs\u0007",
+        "Verify DNS resolution\nfor trycloudflare.com"
+      ]
     },
     backups: {
       count: 4,
@@ -206,6 +217,9 @@ test("parseStatusJson parses canonical status schema including active_users and 
   assert.equal(parsed.server.healthy, true)
   assert.equal(parsed.server.activeWorld, "Curse of Strahd")
   assert.equal(parsed.server.activeUsers, 4)
+  assert.equal(parsed.server.memoryMb, 1380.4)
+  assert.equal(parsed.server.memoryLimitMb, 1536)
+  assert.equal(parsed.server.cpuPercent, 18.7)
   assert.equal(parsed.server.uptimeSeconds, 8100)
   assert.equal(parsed.server.localUrl, "http://127.0.0.1:30000")
   assert.equal(parsed.server.error, "Minor warning from server")
@@ -213,9 +227,17 @@ test("parseStatusJson parses canonical status schema including active_users and 
   assert.equal(parsed.tunnel.error, "cloudflared disconnected retrying")
   assert.equal(parsed.watchdog.running, true)
   assert.equal(parsed.watchdog.restartCount, 2)
+  assert.equal(parsed.watchdog.activeIncident, "Tunnel health probe failing")
   assert.equal(parsed.watchdog.lastIncident, "Tunnel restarted after 3 failed probes")
+  assert.equal(parsed.watchdog.lastIncidentAt, "2026-12-13T21:20:00Z")
+  assert.equal(parsed.watchdog.lastIncidentResolvedAt, "2026-12-13T21:22:30Z")
   assert.equal(parsed.agent.active, true)
   assert.equal(parsed.agent.lastDiagnosisSummary, "Tunnel recovered cleanly")
+  assert.equal(parsed.agent.lastDiagnosisStatus, "degraded")
+  assert.deepEqual(Array.from(parsed.agent.lastDiagnosisActions), [
+    "Check cloudflared logs",
+    "Verify DNS resolution for trycloudflare.com"
+  ])
   assert.equal(parsed.backups.count, 4)
   assert.equal(parsed.backups.lastBackupId, "session_20261213_200000")
   assert.equal(parsed.credentialsConfigured, true)
@@ -259,6 +281,48 @@ test("parseStatusJson handles server.active_users edge cases (0, null, negative,
   assert.equal(hugeUsers.server.activeUsers, 10000)
 })
 
+test("parseStatusJson handles server telemetry fields (memory_mb, memory_limit_mb, cpu_percent) edge cases", () => {
+  const zeroStats = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { memory_mb: 0, memory_limit_mb: 0, cpu_percent: 0 }
+  }))
+  assert.equal(zeroStats.server.memoryMb, 0)
+  assert.equal(zeroStats.server.memoryLimitMb, 0)
+  assert.equal(zeroStats.server.cpuPercent, 0)
+
+  const floatStats = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { memory_mb: 1380.75, memory_limit_mb: 1536.5, cpu_percent: 142.25 }
+  }))
+  assert.equal(floatStats.server.memoryMb, 1380.75)
+  assert.equal(floatStats.server.memoryLimitMb, 1536.5)
+  assert.equal(floatStats.server.cpuPercent, 142.25)
+
+  const missingStats = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "stopped",
+    server: {}
+  }))
+  assert.equal(missingStats.server.memoryMb, null)
+  assert.equal(missingStats.server.memoryLimitMb, null)
+  assert.equal(missingStats.server.cpuPercent, null)
+
+  const badStats = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { memory_mb: -12, memory_limit_mb: true, cpu_percent: "NaN" }
+  }))
+  assert.equal(badStats.server.memoryMb, null)
+  assert.equal(badStats.server.memoryLimitMb, null)
+  assert.equal(badStats.server.cpuPercent, null)
+
+  const hugeStats = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { memory_mb: 99999999, memory_limit_mb: 99999999, cpu_percent: 99999999 }
+  }))
+  assert.equal(hugeStats.server.memoryMb, 1048576)
+  assert.equal(hugeStats.server.memoryLimitMb, 1048576)
+  assert.equal(hugeStats.server.cpuPercent, 100000)
+})
+
 test("parseStatusJson rejects invalid, unrelated, or oversized JSON and bounds error/incident strings", () => {
   assert.equal(Sanitize.parseStatusJson(""), null)
   assert.equal(Sanitize.parseStatusJson("not json"), null)
@@ -278,6 +342,9 @@ test("parseStatusJson rejects invalid, unrelated, or oversized JSON and bounds e
       local_url: "javascript:alert(1)",
       uptime_seconds: -500,
       active_users: "NaN",
+      memory_mb: -1,
+      memory_limit_mb: "Infinity",
+      cpu_percent: false,
       error: "E".repeat(400)
     },
     tunnel: {
@@ -289,7 +356,22 @@ test("parseStatusJson rejects invalid, unrelated, or oversized JSON and bounds e
     watchdog: {
       running: "yes",
       restart_count: -10,
-      last_incident: "I".repeat(400)
+      active_incident: "A".repeat(400),
+      last_incident: "I".repeat(400),
+      last_incident_at: "not-a-timestamp",
+      last_incident_resolved_at: "<script>alert(1)</script>"
+    },
+    agent: {
+      last_diagnosis_status: "compromised",
+      last_diagnosis_actions: [
+        123,
+        "   ",
+        "Action 1\u0000\nline",
+        "Action 2",
+        "Action 3",
+        "B".repeat(400),
+        "Action 5 should be dropped"
+      ]
     },
     backups: {
       count: "NaN",
@@ -304,6 +386,9 @@ test("parseStatusJson rejects invalid, unrelated, or oversized JSON and bounds e
   assert.equal(hostile.server.localUrl, "http://127.0.0.1:65535")
   assert.equal(hostile.server.uptimeSeconds, 0)
   assert.equal(hostile.server.activeUsers, null)
+  assert.equal(hostile.server.memoryMb, null)
+  assert.equal(hostile.server.memoryLimitMb, null)
+  assert.equal(hostile.server.cpuPercent, null)
   assert.equal(hostile.server.error.length, Sanitize.MAX_ERROR_LEN)
   assert.equal(hostile.tunnel.mode, "quick")
   assert.equal(hostile.tunnel.state, "stopped")
@@ -311,9 +396,54 @@ test("parseStatusJson rejects invalid, unrelated, or oversized JSON and bounds e
   assert.equal(hostile.tunnel.error.length, Sanitize.MAX_ERROR_LEN)
   assert.equal(hostile.watchdog.running, false)
   assert.equal(hostile.watchdog.restartCount, 0)
+  assert.equal(hostile.watchdog.activeIncident.length, Sanitize.MAX_ERROR_LEN)
   assert.equal(hostile.watchdog.lastIncident.length, Sanitize.MAX_ERROR_LEN)
+  assert.equal(hostile.watchdog.lastIncidentAt, "")
+  assert.equal(hostile.watchdog.lastIncidentResolvedAt, "")
+  assert.equal(hostile.agent.lastDiagnosisStatus, null)
+  assert.equal(hostile.agent.lastDiagnosisActions.length, Sanitize.MAX_DIAGNOSIS_ACTIONS)
+  assert.equal(hostile.agent.lastDiagnosisActions[0], "Action 1 line")
+  assert.equal(hostile.agent.lastDiagnosisActions[3].length, Sanitize.MAX_DIAGNOSIS_ACTION_LEN)
   assert.equal(hostile.backups.count, 0)
   assert.equal(hostile.backups.lastBackupId, "")
+})
+
+test("parseStatusJson cleanly distinguishes resolved historical incident from active incident and validates diagnosis enums", () => {
+  const resolved = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    watchdog: {
+      running: true,
+      active_incident: null,
+      last_incident: "Server health probe returned HTTP 503 during boot",
+      last_incident_at: "2026-12-18T18:00:00Z",
+      last_incident_resolved_at: "2026-12-18T18:00:45Z"
+    },
+    agent: {
+      last_diagnosis_status: "HEALTHY",
+      last_diagnosis_actions: ["No action required"]
+    }
+  }))
+  assert.equal(resolved.watchdog.activeIncident, "")
+  assert.equal(resolved.watchdog.lastIncident, "Server health probe returned HTTP 503 during boot")
+  assert.equal(resolved.watchdog.lastIncidentAt, "2026-12-18T18:00:00Z")
+  assert.equal(resolved.watchdog.lastIncidentResolvedAt, "2026-12-18T18:00:45Z")
+  assert.equal(resolved.agent.lastDiagnosisStatus, "healthy")
+  assert.deepEqual(Array.from(resolved.agent.lastDiagnosisActions), ["No action required"])
+
+  for (const validStatus of ["healthy", "degraded", "critical", "unknown"]) {
+    const res = Sanitize.parseStatusJson(JSON.stringify({
+      overall: "running",
+      agent: { last_diagnosis_status: validStatus }
+    }))
+    assert.equal(res.agent.lastDiagnosisStatus, validStatus)
+  }
+
+  const nullStatus = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    agent: { last_diagnosis_status: null, last_diagnosis_actions: "not-an-array" }
+  }))
+  assert.equal(nullStatus.agent.lastDiagnosisStatus, null)
+  assert.deepEqual(Array.from(nullStatus.agent.lastDiagnosisActions), [])
 })
 
 test("parseActionJson sanitizes CLI action responses including nested backup.id and diagnosis summary", () => {
@@ -334,10 +464,26 @@ test("parseActionJson sanitizes CLI action responses including nested backup.id 
 
   const diagRes = Sanitize.parseActionJson(JSON.stringify({
     ok: true,
-    summary: "Podman socket healthy;\ncloudflared timed out\u0007"
+    status: "critical",
+    summary: "Podman socket healthy;\ncloudflared timed out\u0007",
+    actions: [
+      "Restart tunnel container\u0007",
+      "Check cloudflared logs",
+      "Verify outbound UDP/TCP 7844",
+      "Retry quick tunnel",
+      "Fifth action clipped"
+    ]
   }))
   assert.equal(diagRes.ok, true)
+  assert.equal(diagRes.status, null)
   assert.equal(diagRes.diagnosisSummary, "Podman socket healthy; cloudflared timed out")
+  assert.equal(diagRes.diagnosisStatus, "critical")
+  assert.deepEqual(Array.from(diagRes.diagnosisActions), [
+    "Restart tunnel container",
+    "Check cloudflared logs",
+    "Verify outbound UDP/TCP 7844",
+    "Retry quick tunnel"
+  ])
 
   const okRes = Sanitize.parseActionJson(JSON.stringify({
     ok: true,
@@ -449,13 +595,13 @@ test("i18n catalogs have exact key parity, placeholder parity, and valid plural 
   }
 })
 
-test("manifest.json conforms to Omarchy plugin schema at version 1.1.0", () => {
+test("manifest.json conforms to Omarchy plugin schema at version 1.2.0", () => {
   const manifestPath = path.join(PLUGIN_DIR, "manifest.json")
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
   assert.equal(manifest.schemaVersion, 1)
   assert.equal(manifest.id, "anansi.foundryctl")
   assert.equal(manifest.name, "FoundryVTT Control")
-  assert.equal(manifest.version, "1.1.0")
+  assert.equal(manifest.version, "1.2.0")
   assert.ok(Array.isArray(manifest.kinds) && manifest.kinds.includes("bar-widget"))
   assert.equal(manifest.entryPoints.barWidget, "BarWidget.qml")
   assert.equal(manifest.barWidget.defaultSection, "tray")
@@ -523,6 +669,14 @@ test("QML files follow Omarchy UI safety, command hygiene, polling, RTL, and gua
   assert.match(barWidgetQml, /Style\.space\(376\)/, "Popup should be widened for long localized strings")
 
   assert.match(barWidgetQml, /Behavior on implicitHeight/, "resultBanner should smoothly animate collapse")
+  assert.match(barWidgetQml, /root\.activeIncident !== ""/, "Problem callout must use activeIncident, not resolved lastIncident")
+  assert.equal(/\|\|\s*root\.lastIncident\s*!==\s*""/.test(barWidgetQml), false, "hasProblem must not trigger on resolved historical lastIncident")
+  assert.match(barWidgetQml, /id:\s*diagStatusPill/, "Structured diagnosis card should render status badge")
+  assert.match(barWidgetQml, /model:\s*root\.lastDiagnosisActions/, "Structured diagnosis card should render bounded actions list")
+  assert.match(barWidgetQml, /highMemoryWarning/, "BarWidget should compute high-memory warning from telemetry")
+  assert.match(barWidgetQml, /id:\s*highMemoryPill/, "BarWidget should render high-memory warning pill")
+  assert.match(barWidgetQml, /strings\.t\("server\.highMemory"\)/, "High-memory warning must use localized server.highMemory template")
+  assert.match(barWidgetQml, />=\s*0\.85/, "High-memory warning threshold must be 85%")
   assert.equal(
     /^\s*property\s+\w+\s+(state|visible|enabled|width|opacity)\s*:/m.test(barWidgetQml),
     false,
