@@ -5,11 +5,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ID="anansi.foundryctl"
 TARGET_DIR="${HOME}/.config/omarchy/plugins/${PLUGIN_ID}"
 
-if [[ -L "${TARGET_DIR}" ]]; then
-  echo "Refusing symlink at ${TARGET_DIR}; removing symlink before clean copy." >&2
-  rm -f "${TARGET_DIR}"
-fi
-
 mkdir -p "${HOME}/.config/omarchy/plugins"
 
 STAGE_DIR="$(mktemp -d "${HOME}/.config/omarchy/plugins/.${PLUGIN_ID}.stage.XXXXXX")"
@@ -28,9 +23,13 @@ cp -L "${SCRIPT_DIR}/manifest.json" "${STAGE_DIR}/manifest.json"
 cp -L "${SCRIPT_DIR}/PlainText.qml" "${STAGE_DIR}/PlainText.qml"
 cp -L "${SCRIPT_DIR}/Sanitize.js" "${STAGE_DIR}/Sanitize.js"
 cp -L "${SCRIPT_DIR}/BarWidget.qml" "${STAGE_DIR}/BarWidget.qml"
-cp -L "${SCRIPT_DIR}/i18n/en.json" "${STAGE_DIR}/i18n/en.json"
-cp -L "${SCRIPT_DIR}/i18n/pt-BR.json" "${STAGE_DIR}/i18n/pt-BR.json"
-cp -L "${SCRIPT_DIR}/i18n/da.json" "${STAGE_DIR}/i18n/da.json"
+shopt -s nullglob
+i18n_files=("${SCRIPT_DIR}"/i18n/*.json)
+if (( ${#i18n_files[@]} == 0 )); then
+  echo "No i18n/*.json catalogs found in ${SCRIPT_DIR}/i18n" >&2
+  exit 1
+fi
+cp -L "${i18n_files[@]}" "${STAGE_DIR}/i18n/"
 
 # Validate staged plugin before replacing live directory.
 omarchy plugin validate "${STAGE_DIR}"

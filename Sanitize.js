@@ -42,11 +42,13 @@ var TUNNEL_STATES = {
   stopped: true,
   starting: true,
   connected: true,
+  degraded: true,
   error: true
 }
 
 var MANAGED_BY_VALUES = {
   systemd: true,
+  "systemd-user": true,
   pid: true,
   none: true
 }
@@ -158,12 +160,49 @@ function sanitizeUrl(value) {
   return ""
 }
 
+var DEFAULT_UPTIME_UNITS = {
+  seconds: "%1s",
+  minutes: "%1m",
+  hours: "%1h",
+  hoursMinutes: "%1h %2m",
+  days: "%1d",
+  daysHours: "%1d %2h"
+}
+
+// Single-pass positional placeholder substitution (%1, %2, ...).
+// Unlike chained QML String.prototype.arg(), dynamic values containing "%1"
+// or "%2" are never re-interpolated by later substitutions.
+function formatTemplate(template, args) {
+  var tpl = template === null || template === undefined ? "" : String(template)
+  if (!args || !args.length) return tpl
+  return tpl.replace(/%(\d+)/g, function(match, numStr) {
+    var idx = Number(numStr) - 1
+    if (idx >= 0 && idx < args.length) {
+      var val = args[idx]
+      return val === null || val === undefined ? "" : String(val)
+    }
+    return match
+  })
+}
+
 function clampInt(value, minVal, maxVal, fallback) {
   if (value === null || value === undefined || value === "") return fallback
+  if (typeof value === "boolean") return fallback
   var n = Number(value)
   if (!isFinite(n)) return fallback
   n = Math.round(n)
   if (n < minVal) return minVal
+  if (n > maxVal) return maxVal
+  return n
+}
+
+function parseOptionalNonNegInt(value, maxVal) {
+  if (value === null || value === undefined || value === "") return null
+  if (typeof value === "boolean") return null
+  var n = Number(value)
+  if (!isFinite(n)) return null
+  n = Math.round(n)
+  if (n < 0) return null
   if (n > maxVal) return maxVal
   return n
 }
@@ -173,22 +212,38 @@ function pickEnum(value, allowed, fallback) {
   return allowed[s] === true ? s : fallback
 }
 
-function formatUptime(seconds) {
+function formatUptime(seconds, units, formatNumberFn) {
   var total = clampInt(seconds, 0, 315360000, 0)
+  var u = isPlainObject(units) ? units : DEFAULT_UPTIME_UNITS
+  var fmt = typeof formatNumberFn === "function"
+    ? function(n) { return String(formatNumberFn(n)) }
+    : function(n) { return String(n) }
+
+  var secTpl = typeof u.seconds === "string" && u.seconds ? u.seconds : DEFAULT_UPTIME_UNITS.seconds
+  var minTpl = typeof u.minutes === "string" && u.minutes ? u.minutes : DEFAULT_UPTIME_UNITS.minutes
+  var hrTpl = typeof u.hours === "string" && u.hours ? u.hours : DEFAULT_UPTIME_UNITS.hours
+  var hrMinTpl = typeof u.hoursMinutes === "string" && u.hoursMinutes ? u.hoursMinutes : DEFAULT_UPTIME_UNITS.hoursMinutes
+  var dayTpl = typeof u.days === "string" && u.days ? u.days : DEFAULT_UPTIME_UNITS.days
+  var dayHrTpl = typeof u.daysHours === "string" && u.daysHours ? u.daysHours : DEFAULT_UPTIME_UNITS.daysHours
+
   if (total < 60) {
-    return total + "s"
+    return formatTemplate(secTpl, [fmt(total)])
   }
   if (total < 3600) {
-    return Math.floor(total / 60) + "m"
+    return formatTemplate(minTpl, [fmt(Math.floor(total / 60))])
   }
   if (total < 86400) {
     var hours = Math.floor(total / 3600)
     var mins = Math.floor((total % 3600) / 60)
-    return mins > 0 ? (hours + "h " + mins + "m") : (hours + "h")
+    return mins > 0
+      ? formatTemplate(hrMinTpl, [fmt(hours), fmt(mins)])
+      : formatTemplate(hrTpl, [fmt(hours)])
   }
   var days = Math.floor(total / 86400)
   var remHours = Math.floor((total % 86400) / 3600)
-  return remHours > 0 ? (days + "d " + remHours + "h") : (days + "d")
+  return remHours > 0
+    ? formatTemplate(dayHrTpl, [fmt(days), fmt(remHours)])
+    : formatTemplate(dayTpl, [fmt(days)])
 }
 
 function safeParseObject(rawText) {
@@ -241,6 +296,7 @@ function parseStatusJson(rawText) {
       localUrl: localUrl,
       uptimeSeconds: clampInt(srv.uptime_seconds, 0, 315360000, 0),
       activeWorld: sanitizeText(srv.active_world || "", 80),
+      activeUsers: parseOptionalNonNegInt(srv.active_users, 10000),
       foundryVersion: sanitizeText(srv.foundry_version || "", 32),
       error: sanitizeText(srv.error || "", MAX_ERROR_LEN)
     },
@@ -288,6 +344,7 @@ function parseActionJson(rawText) {
       error: "",
       url: "",
       backupId: "",
+      diagnosisSummary: "",
       status: null
     }
   }
@@ -296,6 +353,7 @@ function parseActionJson(rawText) {
   var urlCandidate = sanitizeUrl(obj.url || obj.public_url || obj.invite_url || "")
   var nestedBackupId = isPlainObject(obj.backup) ? (obj.backup.id || "") : ""
   var backupId = sanitizeId(nestedBackupId || obj.backup_id || obj.id || "")
+  var diagnosisSummary = sanitizeText(obj.summary || obj.last_diagnosis_summary || "", MAX_TEXT_LEN)
   var embeddedStatus = isPlainObject(obj.status)
     ? parseStatusJson(JSON.stringify(obj.status))
     : (("overall" in obj || "server" in obj) ? parseStatusJson(rawText) : null)
@@ -307,6 +365,7 @@ function parseActionJson(rawText) {
     error: sanitizeText(obj.error || "", MAX_ERROR_LEN),
     url: urlCandidate,
     backupId: backupId,
+    diagnosisSummary: diagnosisSummary,
     status: embeddedStatus
   }
 }

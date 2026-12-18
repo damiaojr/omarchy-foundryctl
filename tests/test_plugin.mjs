@@ -55,6 +55,21 @@ test("sanitizeText strips control chars, normalizes whitespace, and bounds lengt
   assert.equal(truncated.endsWith("\u2026"), true)
 })
 
+test("formatTemplate performs single-pass %N substitution without %1/%2 re-interpolation", () => {
+  assert.equal(
+    Sanitize.formatTemplate("%1 · %2 · %3", ["Curse of %2 %1 Strahd", "4 players", "2h 15m"]),
+    "Curse of %2 %1 Strahd · 4 players · 2h 15m"
+  )
+  assert.equal(
+    Sanitize.formatTemplate("FoundryVTT: %1 · Tunnel: %2", ["Running", "%1 <injected>"]),
+    "FoundryVTT: Running · Tunnel: %1 <injected>"
+  )
+  assert.equal(Sanitize.formatTemplate("%2 before %1", ["first", "second"]), "second before first")
+  assert.equal(Sanitize.formatTemplate("No placeholders", ["ignored"]), "No placeholders")
+  assert.equal(Sanitize.formatTemplate("%1 %9", ["onlyOne"]), "onlyOne %9")
+  assert.equal(Sanitize.formatTemplate(null, ["a"]), "")
+})
+
 test("sanitizeUrl accepts valid https and local http URLs only", () => {
   assert.equal(
     Sanitize.sanitizeUrl("https://cobalt-dragon-42.trycloudflare.com"),
@@ -101,7 +116,7 @@ test("sanitizeUrl rejects unsafe schemes, non-local http, whitespace, control ch
   }
 })
 
-test("formatUptime produces concise durations", () => {
+test("formatUptime produces concise default durations", () => {
   assert.equal(Sanitize.formatUptime(0), "0s")
   assert.equal(Sanitize.formatUptime(-10), "0s")
   assert.equal(Sanitize.formatUptime("bad"), "0s")
@@ -115,11 +130,29 @@ test("formatUptime produces concise durations", () => {
   assert.equal(Sanitize.formatUptime(90000), "1d 1h")
 })
 
-test("parseStatusJson parses canonical status schema and sanitizes fields", () => {
+test("formatUptime supports localized unit templates and custom number formatting", () => {
+  const daUnits = {
+    seconds: "%1s",
+    minutes: "%1m",
+    hours: "%1t",
+    hoursMinutes: "%1t %2m",
+    days: "%1d",
+    daysHours: "%1d %2t"
+  }
+  const arabicDigits = (n) => String(n).replace(/\d/g, (d) => "٠١٢٣٤٥٦٧٨٩"[Number(d)])
+
+  assert.equal(Sanitize.formatUptime(3600, daUnits), "1t")
+  assert.equal(Sanitize.formatUptime(8100, daUnits), "2t 15m")
+  assert.equal(Sanitize.formatUptime(90000, daUnits), "1d 1t")
+  assert.equal(Sanitize.formatUptime(8100, daUnits, arabicDigits), "٢t ١٥m")
+  assert.equal(Sanitize.formatUptime(45, { seconds: "%1 sec" }, arabicDigits), "٤٥ sec")
+})
+
+test("parseStatusJson parses canonical status schema including active_users and error/incident fields", () => {
   const payload = {
     schema_version: 1,
     updated_at: "2026-12-13T21:30:00Z",
-    overall: "running",
+    overall: "degraded",
     server: {
       state: "running",
       healthy: true,
@@ -129,15 +162,16 @@ test("parseStatusJson parses canonical status schema and sanitizes fields", () =
       local_url: "http://127.0.0.1:30000",
       uptime_seconds: 8100,
       active_world: "Curse of\nStrahd",
+      active_users: 4,
       foundry_version: "12.331",
-      error: null
+      error: "Minor warning\u0007 from server"
     },
     tunnel: {
       enabled: true,
       mode: "quick",
-      state: "connected",
+      state: "error",
       public_url: "https://cobalt-dragon.trycloudflare.com",
-      error: null
+      error: "cloudflared\tdisconnected\nretrying"
     },
     watchdog: {
       running: true,
@@ -146,7 +180,7 @@ test("parseStatusJson parses canonical status schema and sanitizes fields", () =
       restart_count: 2,
       last_check_at: "2026-12-13T21:29:55Z",
       escalation_enabled: true,
-      last_incident: null
+      last_incident: "Tunnel restarted after 3 failed probes\u0000"
     },
     agent: {
       active: true,
@@ -167,15 +201,19 @@ test("parseStatusJson parses canonical status schema and sanitizes fields", () =
 
   const parsed = Sanitize.parseStatusJson(JSON.stringify(payload))
   assert.ok(parsed)
-  assert.equal(parsed.overall, "running")
+  assert.equal(parsed.overall, "degraded")
   assert.equal(parsed.server.state, "running")
   assert.equal(parsed.server.healthy, true)
   assert.equal(parsed.server.activeWorld, "Curse of Strahd")
+  assert.equal(parsed.server.activeUsers, 4)
   assert.equal(parsed.server.uptimeSeconds, 8100)
   assert.equal(parsed.server.localUrl, "http://127.0.0.1:30000")
+  assert.equal(parsed.server.error, "Minor warning from server")
   assert.equal(parsed.tunnel.publicUrl, "https://cobalt-dragon.trycloudflare.com")
+  assert.equal(parsed.tunnel.error, "cloudflared disconnected retrying")
   assert.equal(parsed.watchdog.running, true)
   assert.equal(parsed.watchdog.restartCount, 2)
+  assert.equal(parsed.watchdog.lastIncident, "Tunnel restarted after 3 failed probes")
   assert.equal(parsed.agent.active, true)
   assert.equal(parsed.agent.lastDiagnosisSummary, "Tunnel recovered cleanly")
   assert.equal(parsed.backups.count, 4)
@@ -183,7 +221,45 @@ test("parseStatusJson parses canonical status schema and sanitizes fields", () =
   assert.equal(parsed.credentialsConfigured, true)
 })
 
-test("parseStatusJson rejects invalid, unrelated, or oversized JSON and strips malicious fields", () => {
+test("parseStatusJson handles server.active_users edge cases (0, null, negative, non-numeric, oversize)", () => {
+  const zeroUsers = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { active_users: 0 }
+  }))
+  assert.equal(zeroUsers.server.activeUsers, 0)
+
+  const nullUsers = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "stopped",
+    server: { active_users: null }
+  }))
+  assert.equal(nullUsers.server.activeUsers, null)
+
+  const missingUsers = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "stopped",
+    server: {}
+  }))
+  assert.equal(missingUsers.server.activeUsers, null)
+
+  const negUsers = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { active_users: -3 }
+  }))
+  assert.equal(negUsers.server.activeUsers, null)
+
+  const boolUsers = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { active_users: true }
+  }))
+  assert.equal(boolUsers.server.activeUsers, null)
+
+  const hugeUsers = Sanitize.parseStatusJson(JSON.stringify({
+    overall: "running",
+    server: { active_users: 999999 }
+  }))
+  assert.equal(hugeUsers.server.activeUsers, 10000)
+})
+
+test("parseStatusJson rejects invalid, unrelated, or oversized JSON and bounds error/incident strings", () => {
   assert.equal(Sanitize.parseStatusJson(""), null)
   assert.equal(Sanitize.parseStatusJson("not json"), null)
   assert.equal(Sanitize.parseStatusJson("[]"), null)
@@ -200,16 +276,20 @@ test("parseStatusJson rejects invalid, unrelated, or oversized JSON and strips m
       state: "<script>",
       port: 999999,
       local_url: "javascript:alert(1)",
-      uptime_seconds: -500
+      uptime_seconds: -500,
+      active_users: "NaN",
+      error: "E".repeat(400)
     },
     tunnel: {
       mode: "bogus",
       state: "hacked",
-      public_url: "http://evil.invalid/phish"
+      public_url: "http://evil.invalid/phish",
+      error: "T".repeat(400)
     },
     watchdog: {
       running: "yes",
-      restart_count: -10
+      restart_count: -10,
+      last_incident: "I".repeat(400)
     },
     backups: {
       count: "NaN",
@@ -223,16 +303,20 @@ test("parseStatusJson rejects invalid, unrelated, or oversized JSON and strips m
   assert.equal(hostile.server.port, 65535)
   assert.equal(hostile.server.localUrl, "http://127.0.0.1:65535")
   assert.equal(hostile.server.uptimeSeconds, 0)
+  assert.equal(hostile.server.activeUsers, null)
+  assert.equal(hostile.server.error.length, Sanitize.MAX_ERROR_LEN)
   assert.equal(hostile.tunnel.mode, "quick")
   assert.equal(hostile.tunnel.state, "stopped")
   assert.equal(hostile.tunnel.publicUrl, "")
+  assert.equal(hostile.tunnel.error.length, Sanitize.MAX_ERROR_LEN)
   assert.equal(hostile.watchdog.running, false)
   assert.equal(hostile.watchdog.restartCount, 0)
+  assert.equal(hostile.watchdog.lastIncident.length, Sanitize.MAX_ERROR_LEN)
   assert.equal(hostile.backups.count, 0)
   assert.equal(hostile.backups.lastBackupId, "")
 })
 
-test("parseActionJson sanitizes CLI action responses including nested backup.id", () => {
+test("parseActionJson sanitizes CLI action responses including nested backup.id and diagnosis summary", () => {
   const nestedBackup = Sanitize.parseActionJson(JSON.stringify({
     ok: true,
     backup: { id: "20261213-213000-session" },
@@ -247,6 +331,13 @@ test("parseActionJson sanitizes CLI action responses including nested backup.id"
     backup: { id: "../etc/passwd" }
   }))
   assert.equal(hostileBackup.backupId, "")
+
+  const diagRes = Sanitize.parseActionJson(JSON.stringify({
+    ok: true,
+    summary: "Podman socket healthy;\ncloudflared timed out\u0007"
+  }))
+  assert.equal(diagRes.ok, true)
+  assert.equal(diagRes.diagnosisSummary, "Podman socket healthy; cloudflared timed out")
 
   const okRes = Sanitize.parseActionJson(JSON.stringify({
     ok: true,
@@ -310,7 +401,7 @@ test("i18n catalogs have exact key parity, placeholder parity, and valid plural 
   }
 
   const baseKeys = Object.keys(catalogs.en).sort()
-  assert.ok(baseKeys.length > 20, "Expected complete i18n catalog")
+  assert.ok(baseKeys.length > 40, "Expected complete i18n catalog")
 
   const allowedPluralKeys = {
     en: ["one", "other"],
@@ -358,12 +449,13 @@ test("i18n catalogs have exact key parity, placeholder parity, and valid plural 
   }
 })
 
-test("manifest.json conforms to Omarchy plugin schema", () => {
+test("manifest.json conforms to Omarchy plugin schema at version 1.1.0", () => {
   const manifestPath = path.join(PLUGIN_DIR, "manifest.json")
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
   assert.equal(manifest.schemaVersion, 1)
   assert.equal(manifest.id, "anansi.foundryctl")
   assert.equal(manifest.name, "FoundryVTT Control")
+  assert.equal(manifest.version, "1.1.0")
   assert.ok(Array.isArray(manifest.kinds) && manifest.kinds.includes("bar-widget"))
   assert.equal(manifest.entryPoints.barWidget, "BarWidget.qml")
   assert.equal(manifest.barWidget.defaultSection, "tray")
@@ -371,7 +463,18 @@ test("manifest.json conforms to Omarchy plugin schema", () => {
   assert.equal(fs.existsSync(path.join(PLUGIN_DIR, manifest.entryPoints.barWidget)), true)
 })
 
-test("QML files follow Omarchy UI safety and command hygiene rules", () => {
+test("install-plugin.sh copies i18n/*.json via glob and defers TARGET_DIR removal until after validation", () => {
+  const installSh = fs.readFileSync(path.join(PLUGIN_DIR, "install-plugin.sh"), "utf8")
+  assert.match(installSh, /i18n\/\*\.json/, "install-plugin.sh should copy i18n/*.json via glob")
+  assert.equal(/i18n\/pt-BR\.json/.test(installSh), false, "install-plugin.sh should not hardcode pt-BR.json")
+  assert.equal(/i18n\/da\.json/.test(installSh), false, "install-plugin.sh should not hardcode da.json")
+  const validateIdx = installSh.indexOf('omarchy plugin validate "${STAGE_DIR}"')
+  const rmTargetIdx = installSh.indexOf('rm -rf "${TARGET_DIR}"')
+  assert.ok(validateIdx > 0 && rmTargetIdx > validateIdx, "TARGET_DIR must only be removed after STAGE_DIR validation succeeds")
+  assert.equal(/rm -f "\$\{TARGET_DIR\}"/.test(installSh), false, "Must not delete TARGET_DIR symlink before validation succeeds")
+})
+
+test("QML files follow Omarchy UI safety, command hygiene, polling, RTL, and guardrail rules", () => {
   const plainTextQml = fs.readFileSync(path.join(PLUGIN_DIR, "PlainText.qml"), "utf8")
   assert.match(plainTextQml, /textFormat:\s*Text\.PlainText/)
 
@@ -379,15 +482,47 @@ test("QML files follow Omarchy UI safety and command hygiene rules", () => {
   assert.equal(/\bText\s*\{/.test(barWidgetQml), false, "BarWidget.qml should use PlainText instead of raw Text")
   assert.equal(/\bsh\s*-c\b/.test(barWidgetQml), false, "Must never invoke sh -c")
   assert.equal(/root\.bar\.run\s*\(/.test(barWidgetQml), false, "Must use Process argv arrays instead of bar.run")
+  assert.equal(/\.arg\s*\(/.test(barWidgetQml), false, "Must use Sanitize.formatTemplate instead of chained .arg()")
+  assert.match(barWidgetQml, /Sanitize\.formatTemplate\(/)
   assert.match(barWidgetQml, /tooltipText:\s*Sanitize\.neutralizeMarkup\(/)
+  assert.match(barWidgetQml, /PanelToolTip\s*\{/, "Should use PanelToolTip for hover hints")
   assert.match(barWidgetQml, /Style\.duration\(/)
   assert.match(barWidgetQml, /Style\.easeOut/)
   assert.match(barWidgetQml, /XDG_STATE_HOME/, "Should honor XDG_STATE_HOME for state.json")
   assert.match(barWidgetQml, /Sanitize\.extractStartProblem\(/, "Should guard start/restart against error/degraded status")
-  assert.match(barWidgetQml, /horizontalAlignment:\s*Text\.AlignRight/, "Summary values should use Text.AlignRight so Qt LayoutMirroring mirrors them cleanly in RTL")
-  assert.equal(/\btrailingTextAlign\b/.test(barWidgetQml), false, "Should not double-flip alignment on top of Qt LayoutMirroring")
+
+  // Polling & rewrite loop guards
+  assert.match(barWidgetQml, /!actionProc\.running/, "activeRefreshTimer must not run while actionProc is running")
+  assert.match(barWidgetQml, /root\.overallStatus !== "stopped"/, "activeRefreshTimer must never run when stopped")
+  assert.match(barWidgetQml, /\?\s*5000\s*:\s*15000/, "activeRefreshTimer should back off between 5s and 15s")
+  assert.match(barWidgetQml, /cliResolved/, "Should resolve foundryctl CLI executable only once")
+  assert.match(barWidgetQml, /statusEpoch/, "Should guard statusProc results with a monotonic statusEpoch")
+  assert.match(barWidgetQml, /statusProc\.requestEpoch === root\.statusEpoch/, "Should discard stale statusProc results")
+  assert.match(barWidgetQml, /onOverallStatusChanged:\s*clearPendingConfirm\(\)/, "Should disarm confirmation on external status transitions")
+  assert.match(barWidgetQml, /id:\s*terminalFallbackProc/, "Should use a dedicated fallback Process for terminal launch")
+  assert.match(barWidgetQml, /id:\s*notifyFallbackProc/, "Should use a dedicated fallback Process for desktop notifications")
+  assert.equal(/stateFile\.reload\(\)/.test(barWidgetQml), false, "Should rely on FileView watchChanges without redundant stateFile.reload() double-triggers")
+
+  // Guardrails, error surfacing, feedback timers
+  assert.match(barWidgetQml, /\["stop",\s*"--yes",\s*"--json"\]/, "Confirmed stop must pass --yes --json")
+  assert.match(barWidgetQml, /\["restart",\s*"--yes",\s*"--json"\]/, "Confirmed restart must pass --yes --json")
+  assert.match(barWidgetQml, /\["agent",\s*"diagnose",\s*"--json"\]/, "Should wire contextual Diagnose action")
+  assert.match(barWidgetQml, /confirmResetTimer/, "Should auto-reset 2-click confirmation")
+  assert.match(barWidgetQml, /bannerAutoHideTimer/, "Should auto-dismiss non-error banners")
+  assert.match(barWidgetQml, /copyFlashTimer/, "Should flash bar glyph/accent on tray copy")
+  assert.match(barWidgetQml, /omarchy-notification-send/, "Should notify on closed-popup tray copy")
+  assert.match(barWidgetQml, /notify-send/, "Should include notify-send fallback")
+  assert.match(barWidgetQml, /openUrlProc[\s\S]*onExited:/, "Should handle openUrlProc non-zero exit")
+
+  // RTL alignment mirroring & keyboard navigation
+  assert.match(barWidgetQml, /Commons\.I18n\.rightToLeft\s*\?\s*Text\.AlignRight\s*:\s*Text\.AlignLeft/)
+  assert.match(barWidgetQml, /Commons\.I18n\.rightToLeft\s*\?\s*Text\.AlignLeft\s*:\s*Text\.AlignRight/)
+  assert.equal(/horizontalAlignment:\s*Text\.Align(Left|Right)\b/.test(barWidgetQml), false, "All explicit Text.AlignLeft/AlignRight must be mirrored via Commons.I18n.rightToLeft")
+  assert.match(barWidgetQml, /Keys\.onEscapePressed/, "Should close popup on Escape key")
+  assert.match(barWidgetQml, /activeFocusOnTab/, "Interactive controls should support Tab focus order")
+  assert.match(barWidgetQml, /Style\.space\(376\)/, "Popup should be widened for long localized strings")
+
   assert.match(barWidgetQml, /Behavior on implicitHeight/, "resultBanner should smoothly animate collapse")
-  assert.equal(/\bbinProbed\b/.test(barWidgetQml), false, "Dead binProbed branch should be removed")
   assert.equal(
     /^\s*property\s+\w+\s+(state|visible|enabled|width|opacity)\s*:/m.test(barWidgetQml),
     false,

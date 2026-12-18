@@ -19,21 +19,27 @@ BarWidget {
 
   readonly property color popupText: Commons.Color.popups.text
   readonly property color popupMutedText: Util.alpha(Commons.Color.popups.text, 0.68)
+  readonly property int leadingAlign: Commons.I18n.rightToLeft ? Text.AlignRight : Text.AlignLeft
+  readonly property int trailingAlign: Commons.I18n.rightToLeft ? Text.AlignLeft : Text.AlignRight
 
   property bool popupOpen: false
   property string overallStatus: "stopped"
   property string serverStatus: "stopped"
   property bool serverHealthy: false
   property string activeWorld: ""
+  property int activeUsers: -1
   property string foundryVersion: ""
   property int uptimeSeconds: 0
   property string localUrl: "http://127.0.0.1:30000"
+  property string serverError: ""
   property bool tunnelEnabled: true
   property string tunnelMode: "quick"
   property string tunnelStatus: "stopped"
   property string publicUrl: ""
+  property string tunnelError: ""
   property bool watchdogRunning: false
   property int watchdogRestarts: 0
+  property string lastIncident: ""
   property bool agentActive: false
   property bool agentEscalation: false
   property string lastDiagnosis: ""
@@ -49,6 +55,15 @@ BarWidget {
   property string foundryctlBin: "foundryctl"
   property string pendingToggleTarget: ""
   property bool statusRefreshManual: false
+  property bool stateLoaded: false
+  property bool cliResolved: false
+  property int statusEpoch: 0
+  property string pendingConfirmOp: ""
+  property bool diagnosisExpanded: false
+  property bool copyTriggeredFromTray: false
+  property bool copyFlashActive: false
+  property var pendingTerminalFallbackCmd: []
+  property var pendingNotifyFallbackCmd: []
 
   readonly property bool isBusy: root.activeOperation !== "" || root.overallStatus === "starting"
   readonly property bool serverActive: root.overallStatus === "running"
@@ -59,25 +74,41 @@ BarWidget {
   readonly property bool canRestart: root.overallStatus === "running"
     || root.overallStatus === "degraded"
     || root.serverStatus === "running"
+  readonly property bool tunnelDisabled: !root.tunnelEnabled || root.tunnelMode === "none"
+  readonly property bool hasProblem: root.overallStatus === "degraded"
+    || root.overallStatus === "error"
+    || root.tunnelStatus === "degraded"
+    || root.tunnelStatus === "error"
+    || root.serverError !== ""
+    || root.tunnelError !== ""
+    || root.lastIncident !== ""
 
   readonly property string safePublicUrl: Sanitize.sanitizeUrl(root.publicUrl)
   readonly property string safeLocalUrl: Sanitize.sanitizeUrl(root.localUrl)
+  readonly property string gmUrl: (root.serverActive && root.safeLocalUrl !== "") ? root.safeLocalUrl : ""
   readonly property string inviteUrl: {
     if (root.safePublicUrl !== "") return root.safePublicUrl
-    if (root.serverActive && root.safeLocalUrl !== "") return root.safeLocalUrl
+    if (root.tunnelDisabled && root.serverActive && root.safeLocalUrl !== "") return root.safeLocalUrl
     return ""
   }
 
   readonly property string barGlyph: {
+    if (root.copyFlashActive) return "󰄬"
     if (root.overallStatus === "stopped" && root.activeOperation === "") {
       return "󰗪"
     }
     return "󱅕"
   }
 
-  readonly property bool barUrgent: root.overallStatus === "degraded" || root.overallStatus === "error"
-  readonly property bool barActive: root.barUrgent || root.overallStatus === "starting" || root.activeOperation !== ""
-  readonly property bool barDimmed: root.overallStatus === "stopped" && root.activeOperation === ""
+  readonly property bool barUrgent: !root.copyFlashActive
+    && (root.overallStatus === "degraded" || root.overallStatus === "error")
+  readonly property bool barActive: root.copyFlashActive
+    || root.barUrgent
+    || root.overallStatus === "starting"
+    || root.activeOperation !== ""
+  readonly property bool barDimmed: !root.copyFlashActive
+    && root.overallStatus === "stopped"
+    && root.activeOperation === ""
 
   readonly property color statusAccent: {
     if (root.overallStatus === "running") return Commons.Color.accent
@@ -93,6 +124,10 @@ BarWidget {
     return Commons.Color.urgent
   }
 
+  readonly property color problemAccent: (root.overallStatus === "error" || root.serverError !== "")
+    ? Commons.Color.urgent
+    : Commons.Color.warning
+
   readonly property string overallLabel: strings.t("status." + root.overallStatus, strings.t("status.stopped"))
 
   readonly property string serverRowValue: {
@@ -100,17 +135,31 @@ BarWidget {
       return strings.t("status.notConfigured")
     }
     if (root.serverActive) {
-      var upText = Sanitize.formatUptime(root.uptimeSeconds)
-      if (root.activeWorld !== "") {
-        return strings.t("server.worldUptime").arg(root.activeWorld).arg(upText)
-      }
       var healthLabel = root.serverHealthy
         ? strings.t("status.healthy")
         : strings.t("status." + root.serverStatus, strings.t("status.starting"))
-      if (root.uptimeSeconds > 0) {
-        return strings.t("server.statusUptime").arg(healthLabel).arg(upText)
+      var primary = root.activeWorld !== "" ? root.activeWorld : healthLabel
+      var hasPlayers = root.activeUsers > 0
+      var hasUptime = root.uptimeSeconds > 0
+      var playersText = hasPlayers
+        ? Sanitize.formatTemplate(
+          strings.tn("server.players", root.activeUsers),
+          [Commons.I18n.formatNumber(root.activeUsers, 0)]
+        )
+        : ""
+      var upText = hasUptime ? root.formatLocalizedUptime(root.uptimeSeconds) : ""
+
+      if (hasPlayers && hasUptime) {
+        return Sanitize.formatTemplate(strings.t("server.worldPlayersUptime"), [primary, playersText, upText])
       }
-      return healthLabel
+      if (hasPlayers) {
+        return Sanitize.formatTemplate(strings.t("server.worldPlayers"), [primary, playersText])
+      }
+      if (hasUptime) {
+        var tpl = root.activeWorld !== "" ? strings.t("server.worldUptime") : strings.t("server.statusUptime")
+        return Sanitize.formatTemplate(tpl, [primary, upText])
+      }
+      return primary
     }
     return strings.t("status." + root.serverStatus, strings.t("status.stopped"))
   }
@@ -124,15 +173,16 @@ BarWidget {
   }
 
   readonly property string tunnelIcon: {
-    if (!root.tunnelEnabled || root.tunnelMode === "none") return "󰅤"
+    if (root.tunnelDisabled) return "󰅤"
+    if (root.tunnelStatus === "error") return "󰧠"
+    if (root.tunnelStatus === "degraded") return "󰀪"
     if (root.tunnelStatus === "connected" || root.safePublicUrl !== "") return "󰅠"
     if (root.tunnelStatus === "starting") return "󰘿"
-    if (root.tunnelStatus === "error") return "󰧠"
     return "󰅤"
   }
 
   readonly property string tunnelRowValue: {
-    if (!root.tunnelEnabled || root.tunnelMode === "none") {
+    if (root.tunnelDisabled) {
       return strings.t("tunnel.disabled")
     }
     if (root.safePublicUrl !== "") {
@@ -143,6 +193,7 @@ BarWidget {
 
   readonly property color tunnelRowColor: {
     if (root.tunnelStatus === "error") return Commons.Color.urgent
+    if (root.tunnelStatus === "degraded") return Commons.Color.warning
     if (root.safePublicUrl !== "" || root.tunnelStatus === "connected") return root.popupText
     return root.popupMutedText
   }
@@ -150,8 +201,10 @@ BarWidget {
   readonly property string watchdogRowValue: {
     if (!root.watchdogRunning) return strings.t("state.off")
     if (root.watchdogRestarts > 0) {
-      return strings.tn("watchdog.onWithRestarts", root.watchdogRestarts)
-        .arg(Commons.I18n.formatNumber(root.watchdogRestarts, 0))
+      return Sanitize.formatTemplate(
+        strings.tn("watchdog.onWithRestarts", root.watchdogRestarts),
+        [Commons.I18n.formatNumber(root.watchdogRestarts, 0)]
+      )
     }
     return strings.t("state.on")
   }
@@ -163,19 +216,22 @@ BarWidget {
     var countText = Commons.I18n.formatNumber(root.backupCount, 0)
     var formattedDate = root.formatLocalizedDate(root.lastBackupAt)
     if (formattedDate !== "") {
-      return strings.tn("backups.countWithDate", root.backupCount).arg(countText).arg(formattedDate)
+      return Sanitize.formatTemplate(
+        strings.tn("backups.countWithDate", root.backupCount),
+        [countText, formattedDate]
+      )
     }
-    return strings.tn("backups.count", root.backupCount).arg(countText)
+    return Sanitize.formatTemplate(strings.tn("backups.count", root.backupCount), [countText])
   }
 
   readonly property string effectiveBannerText: {
     if (root.bannerKey !== "") {
       var p = root.bannerParams || ({})
       if (root.bannerKey === "banner.error") {
-        return strings.t("banner.error").arg(p.detail || "")
+        return Sanitize.formatTemplate(strings.t("banner.error"), [p.detail || ""])
       }
       if (root.bannerKey === "banner.backupCreatedId") {
-        return strings.t("banner.backupCreatedId").arg(p.id || "")
+        return Sanitize.formatTemplate(strings.t("banner.backupCreatedId"), [p.id || ""])
       }
       return strings.t(root.bannerKey)
     }
@@ -185,22 +241,36 @@ BarWidget {
   readonly property string rawTooltip: {
     if (root.activeOperation !== "") {
       var opLabel = strings.t("op." + root.activeOperation, root.overallLabel)
-      return strings.t("tooltip.busy").arg(opLabel)
+      return Sanitize.formatTemplate(strings.t("tooltip.busy"), [opLabel])
     }
-    var tunnelTip = (!root.tunnelEnabled || root.tunnelMode === "none")
+    var tunnelTip = root.tunnelDisabled
       ? strings.t("tunnel.disabled")
       : (root.safePublicUrl !== "" ? root.safePublicUrl : strings.t("tunnel." + root.tunnelStatus, strings.t("tunnel.stopped")))
     var wdTip = root.watchdogRunning ? strings.t("state.on") : strings.t("state.off")
     var agTip = root.agentActive ? strings.t("agent.active") : strings.t("state.off")
-    return strings.t("tooltip.summary")
-      .arg(root.overallLabel)
-      .arg(tunnelTip)
-      .arg(wdTip)
-      .arg(agTip)
+    return Sanitize.formatTemplate(
+      strings.t("tooltip.summary"),
+      [root.overallLabel, tunnelTip, wdTip, agTip]
+    )
   }
 
   function close() {
     popupOpen = false
+  }
+
+  function formatLocalizedUptime(seconds) {
+    return Sanitize.formatUptime(
+      seconds,
+      {
+        seconds: strings.t("uptime.seconds"),
+        minutes: strings.t("uptime.minutes"),
+        hours: strings.t("uptime.hours"),
+        hoursMinutes: strings.t("uptime.hoursMinutes"),
+        days: strings.t("uptime.days"),
+        daysHours: strings.t("uptime.daysHours")
+      },
+      function(n) { return Commons.I18n.formatNumber(n, 0) }
+    )
   }
 
   function formatLocalizedDate(isoText) {
@@ -210,38 +280,123 @@ BarWidget {
     return d.toLocaleString(loc, Locale.ShortFormat)
   }
 
+  function clearPendingConfirm() {
+    pendingConfirmOp = ""
+    confirmResetTimer.stop()
+  }
+
+  function armConfirm(op) {
+    pendingConfirmOp = op
+    confirmResetTimer.restart()
+  }
+
   function setBannerKey(kind, key, params) {
     bannerKind = kind
     bannerKey = key
     bannerParams = params || ({})
     bannerMessage = ""
+    if (kind === "success") {
+      bannerAutoHideTimer.restart()
+    } else {
+      bannerAutoHideTimer.stop()
+    }
   }
 
   function clearBanner() {
+    bannerAutoHideTimer.stop()
     bannerKind = ""
     bannerKey = ""
     bannerParams = ({})
     bannerMessage = ""
   }
 
+  function triggerCopyFlash() {
+    copyFlashActive = true
+    copyFlashTimer.restart()
+  }
+
+  function sendDesktopNotification(headline, body) {
+    var safeHead = Sanitize.neutralizeMarkup(headline, Sanitize.MAX_TEXT_LEN)
+    var safeBody = Sanitize.neutralizeMarkup(body, Sanitize.MAX_TOOLTIP_LEN)
+    if (safeHead === "") return
+    if (notifyProc.running || notifyFallbackProc.running) return
+    pendingNotifyFallbackCmd = ["notify-send", "--app-name=FoundryVTT", "--", safeHead, safeBody]
+    notifyProc.handledExit = false
+    notifyProc.command = [
+      "omarchy-notification-send",
+      "--app-name", "FoundryVTT",
+      "-g", "󱅕",
+      "--transient",
+      safeHead,
+      safeBody
+    ]
+    notifyProc.running = true
+  }
+
+  function runNotifyFallback() {
+    if (notifyFallbackProc.running || root.pendingNotifyFallbackCmd.length === 0) return
+    var cmd = root.pendingNotifyFallbackCmd
+    root.pendingNotifyFallbackCmd = []
+    notifyFallbackProc.command = cmd
+    notifyFallbackProc.running = true
+  }
+
+  function launchTerminalCommand(title, cliArgs) {
+    if (terminalProc.running || terminalFallbackProc.running) return
+    var tuiCmd = ["omarchy-launch-tui", "--title=" + title, root.foundryctlBin]
+    var fallbackCmd = ["xdg-terminal-exec", root.foundryctlBin]
+    for (var i = 0; i < cliArgs.length; i++) {
+      tuiCmd.push(cliArgs[i])
+      fallbackCmd.push(cliArgs[i])
+    }
+    pendingTerminalFallbackCmd = fallbackCmd
+    terminalProc.handledExit = false
+    terminalProc.command = tuiCmd
+    terminalProc.running = true
+  }
+
+  function runTerminalFallback(fallbackErrDetail) {
+    if (root.pendingTerminalFallbackCmd.length > 0 && !terminalFallbackProc.running) {
+      var cmd = root.pendingTerminalFallbackCmd
+      root.pendingTerminalFallbackCmd = []
+      terminalFallbackProc.handledExit = false
+      terminalFallbackProc.command = cmd
+      terminalFallbackProc.running = true
+      return
+    }
+    if (fallbackErrDetail !== "") {
+      root.setBannerKey("error", "banner.error", { detail: fallbackErrDetail })
+    } else {
+      root.setBannerKey("error", "banner.terminalFailed", {})
+    }
+  }
+
   function applyParsedStatus(parsed) {
     if (!parsed) return
+    stateLoaded = true
     overallStatus = parsed.overall
     serverStatus = parsed.server.state
     serverHealthy = parsed.server.healthy
     activeWorld = parsed.server.activeWorld
+    activeUsers = parsed.server.activeUsers !== null ? parsed.server.activeUsers : -1
     foundryVersion = parsed.server.foundryVersion
     uptimeSeconds = parsed.server.uptimeSeconds
     localUrl = parsed.server.localUrl
+    serverError = parsed.server.error
     tunnelEnabled = parsed.tunnel.enabled
     tunnelMode = parsed.tunnel.mode
     tunnelStatus = parsed.tunnel.state
     publicUrl = parsed.tunnel.publicUrl
+    tunnelError = parsed.tunnel.error
     watchdogRunning = parsed.watchdog.running
     watchdogRestarts = parsed.watchdog.restartCount
+    lastIncident = parsed.watchdog.lastIncident
     agentActive = parsed.agent.active
     agentEscalation = parsed.agent.escalationEnabled
     lastDiagnosis = parsed.agent.lastDiagnosisSummary
+    if (lastDiagnosis === "") {
+      diagnosisExpanded = false
+    }
     backupCount = parsed.backups.count
     lastBackupAt = parsed.backups.lastBackupAt
     credentialsConfigured = parsed.credentialsConfigured
@@ -253,25 +408,34 @@ BarWidget {
     applyParsedStatus(parsed)
   }
 
-  function resolveCliAndRefresh() {
+  function resolveCliOnce() {
+    if (cliResolved) return
     if (localBinPath !== "" && !probeLocalBinProc.running) {
+      probeLocalBinProc.handledExit = false
       probeLocalBinProc.command = ["/usr/bin/test", "-x", localBinPath]
       probeLocalBinProc.running = true
       return
     }
-    refreshStatus(false)
+    cliResolved = true
+    if (!stateLoaded || overallStatus !== "stopped") {
+      refreshStatus(false)
+    }
   }
 
   function refreshStatus(manual) {
     if (statusProc.running) return
+    if (manual !== true && root.activeOperation !== "") return
     statusRefreshManual = manual === true
     statusProc.handledExit = false
+    statusProc.requestEpoch = root.statusEpoch
     statusProc.command = [root.foundryctlBin, "status", "--json"]
     statusProc.running = true
   }
 
   function runCliAction(opName, args, toggleTarget) {
     if (actionProc.running) return
+    clearPendingConfirm()
+    root.statusEpoch += 1
     activeOperation = opName
     pendingToggleTarget = toggleTarget || ""
     actionProc.handledExit = false
@@ -286,15 +450,24 @@ BarWidget {
   function toggleServer() {
     if (root.activeOperation !== "") return
     if (root.serverActive) {
-      runCliAction("stop", ["stop", "--json"], "")
+      if (root.pendingConfirmOp !== "stop") {
+        armConfirm("stop")
+        return
+      }
+      runCliAction("stop", ["stop", "--yes", "--json"], "")
     } else {
+      if (!root.credentialsConfigured) return
       runCliAction("start", ["start", "--json"], "")
     }
   }
 
   function restartServer() {
     if (root.activeOperation !== "" || !root.canRestart) return
-    runCliAction("restart", ["restart", "--json"], "")
+    if (root.pendingConfirmOp !== "restart") {
+      armConfirm("restart")
+      return
+    }
+    runCliAction("restart", ["restart", "--yes", "--json"], "")
   }
 
   function toggleWatchdog() {
@@ -310,26 +483,50 @@ BarWidget {
   }
 
   function openAgentTerminal() {
-    if (root.activeOperation !== "" || !root.agentActive) return
+    if (root.activeOperation !== "") return
     runCliAction("agentOpen", ["agent", "open", "--json"], "")
   }
 
-  function copyInviteUrl() {
+  function runDiagnose() {
+    if (root.activeOperation !== "") return
+    runCliAction("diagnose", ["agent", "diagnose", "--json"], "")
+  }
+
+  function openLogsTerminal() {
+    clearPendingConfirm()
+    var svc = (root.tunnelError !== "" && root.serverError === "") ? "tunnel" : "server"
+    launchTerminalCommand("FoundryVTT Logs", ["logs", "--service", svc, "--follow"])
+  }
+
+  function openSetupTerminal() {
+    clearPendingConfirm()
+    launchTerminalCommand("FoundryVTT Setup", ["setup"])
+  }
+
+  function copyInviteUrl(fromTray) {
     if (root.activeOperation !== "") return
     if (root.inviteUrl === "") {
       setBannerKey("warning", "banner.noUrl", {})
+      if (fromTray && !root.popupOpen) {
+        sendDesktopNotification(strings.t("title"), strings.t("banner.noUrl"))
+      }
       return
     }
-    runCliAction("copy", ["url", "--copy", "--json"], "")
+    copyTriggeredFromTray = fromTray === true
+    var args = root.tunnelDisabled
+      ? ["url", "--local", "--copy", "--json"]
+      : ["url", "--copy", "--json"]
+    runCliAction("copy", args, "")
   }
 
-  function openInviteUrl() {
-    var safeUrl = Sanitize.sanitizeUrl(root.inviteUrl)
+  function openGmUrl() {
+    var safeUrl = Sanitize.sanitizeUrl(root.gmUrl)
     if (safeUrl === "") {
       setBannerKey("warning", "banner.noUrl", {})
       return
     }
     if (openUrlProc.running) return
+    openUrlProc.handledExit = false
     openUrlProc.command = ["xdg-open", safeUrl]
     openUrlProc.running = true
   }
@@ -340,16 +537,23 @@ BarWidget {
   }
 
   function handleActionFinished(op, toggleTarget, exitCode, exitStatus, stdoutText, stderrText) {
+    var fromTray = root.copyTriggeredFromTray
     activeOperation = ""
     pendingToggleTarget = ""
+    copyTriggeredFromTray = false
 
     var parsed = Sanitize.parseActionJson(stdoutText)
+    var appliedEmbeddedStatus = false
     if (parsed.status) {
       applyParsedStatus(parsed.status)
+      appliedEmbeddedStatus = true
     }
 
     if (exitCode === 127 && String(stdoutText || "").trim() === "") {
       setBannerKey("error", "banner.cliMissing", {})
+      if (op === "copy" && fromTray && !root.popupOpen) {
+        sendDesktopNotification(strings.t("title"), strings.t("banner.cliMissing"))
+      }
       return
     }
 
@@ -361,7 +565,15 @@ BarWidget {
         detail = strings.t("status.error")
       }
       setBannerKey("error", "banner.error", { detail: detail })
-      refreshStatus(false)
+      if (op === "copy" && fromTray && !root.popupOpen) {
+        sendDesktopNotification(
+          strings.t("title"),
+          Sanitize.formatTemplate(strings.t("banner.error"), [detail])
+        )
+      }
+      if (!appliedEmbeddedStatus && op !== "copy") {
+        refreshStatus(false)
+      }
       return
     }
 
@@ -383,8 +595,22 @@ BarWidget {
       setBannerKey("success", toggleTarget === "start" ? "banner.agentOn" : "banner.agentOff", {})
     } else if (op === "agentOpen") {
       setBannerKey("success", "banner.agentOpened", {})
+    } else if (op === "diagnose") {
+      if (parsed.diagnosisSummary !== "") {
+        root.lastDiagnosis = parsed.diagnosisSummary
+        root.diagnosisExpanded = true
+      }
+      setBannerKey("success", "banner.diagnosed", {})
     } else if (op === "copy") {
       setBannerKey("success", "banner.urlCopied", {})
+      triggerCopyFlash()
+      if (!root.popupOpen) {
+        var copiedUrl = parsed.url !== "" ? parsed.url : root.inviteUrl
+        var notifyBody = copiedUrl !== ""
+          ? Sanitize.formatTemplate(strings.t("notify.urlCopiedDetail"), [copiedUrl])
+          : strings.t("banner.urlCopied")
+        sendDesktopNotification(strings.t("title"), notifyBody)
+      }
     } else if (op === "backup") {
       if (parsed.backupId !== "") {
         setBannerKey("success", "banner.backupCreatedId", { id: parsed.backupId })
@@ -393,23 +619,33 @@ BarWidget {
       }
     }
 
-    refreshStatus(false)
-    if (stateFile.path !== "") {
-      stateFile.reload()
+    // Rely on FileView for state.json updates; only fetch status once if action
+    // did not embed canonical status and actually mutates server/backup/agent state.
+    if (!appliedEmbeddedStatus && op !== "copy") {
+      refreshStatus(false)
     }
   }
 
+  onOverallStatusChanged: clearPendingConfirm()
+  onServerActiveChanged: clearPendingConfirm()
+  onCanRestartChanged: clearPendingConfirm()
+
   onPopupOpenChanged: {
+    clearPendingConfirm()
     if (popupOpen) {
-      refreshStatus()
-      if (stateFile.path !== "") {
-        stateFile.reload()
+      if (cliResolved && !actionProc.running && (!stateLoaded || overallStatus !== "stopped")) {
+        refreshStatus(false)
       }
+      Qt.callLater(function() {
+        if (root.popupOpen) {
+          popupFocusScope.forceActiveFocus()
+        }
+      })
     }
   }
 
   Component.onCompleted: {
-    resolveCliAndRefresh()
+    resolveCliOnce()
   }
 
   Commons.Translations {
@@ -423,32 +659,76 @@ BarWidget {
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: root.applyStatusText(text())
+    onLoaded: {
+      root.statusEpoch += 1
+      root.applyStatusText(text())
+    }
   }
 
-  // Only active while the popup is open, starting up, or running an action.
-  // Stopped completely when idle so the widget never polls in the background.
+  // Never polls when stopped or while an action process is running.
+  // Backs off to 5s while starting and 15s while popup is open and active.
   Timer {
     id: activeRefreshTimer
-    interval: 2500
+    interval: (root.overallStatus === "starting" || root.activeOperation === "start") ? 5000 : 15000
     repeat: true
-    running: root.popupOpen || root.overallStatus === "starting" || root.activeOperation !== ""
-    onTriggered: root.refreshStatus()
+    running: !actionProc.running
+      && root.overallStatus !== "stopped"
+      && (root.popupOpen || root.overallStatus === "starting" || root.activeOperation === "start")
+    onTriggered: root.refreshStatus(false)
+  }
+
+  Timer {
+    id: confirmResetTimer
+    interval: 4000
+    repeat: false
+    onTriggered: root.pendingConfirmOp = ""
+  }
+
+  Timer {
+    id: bannerAutoHideTimer
+    interval: 4000
+    repeat: false
+    onTriggered: {
+      if (root.bannerKind === "success") {
+        root.clearBanner()
+      }
+    }
+  }
+
+  Timer {
+    id: copyFlashTimer
+    interval: 1200
+    repeat: false
+    onTriggered: root.copyFlashActive = false
   }
 
   Process {
     id: probeLocalBinProc
+    property bool handledExit: false
     onExited: function(exitCode) {
+      handledExit = true
+      root.cliResolved = true
       if (exitCode === 0 && root.localBinPath !== "") {
         root.foundryctlBin = root.localBinPath
       }
-      root.refreshStatus(false)
+      if (!root.stateLoaded || root.overallStatus !== "stopped") {
+        root.refreshStatus(false)
+      }
+    }
+    onRunningChanged: {
+      if (!running && !handledExit && !root.cliResolved) {
+        root.cliResolved = true
+        if (!root.stateLoaded || root.overallStatus !== "stopped") {
+          root.refreshStatus(false)
+        }
+      }
     }
   }
 
   Process {
     id: statusProc
     property bool handledExit: false
+    property int requestEpoch: 0
     stdout: StdioCollector { id: statusStdout; waitForEnd: true }
     stderr: StdioCollector { id: statusStderr; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
@@ -456,7 +736,9 @@ BarWidget {
       var manual = root.statusRefreshManual
       root.statusRefreshManual = false
       if (exitCode === 0 && exitStatus === 0) {
-        root.applyStatusText(statusStdout.text)
+        if (root.activeOperation === "" && statusProc.requestEpoch === root.statusEpoch) {
+          root.applyStatusText(statusStdout.text)
+        }
       } else if (manual) {
         if (exitCode === 127 && String(statusStdout.text || "").trim() === "") {
           root.setBannerKey("error", "banner.cliMissing", {})
@@ -495,15 +777,103 @@ BarWidget {
     }
     onRunningChanged: {
       if (!running && !handledExit && root.activeOperation !== "") {
+        var wasCopy = root.activeOperation === "copy"
+        var fromTray = root.copyTriggeredFromTray
         root.activeOperation = ""
         root.pendingToggleTarget = ""
+        root.copyTriggeredFromTray = false
         root.setBannerKey("error", "banner.cliMissing", {})
+        if (wasCopy && fromTray && !root.popupOpen) {
+          root.sendDesktopNotification(strings.t("title"), strings.t("banner.cliMissing"))
+        }
       }
     }
   }
 
   Process {
     id: openUrlProc
+    property bool handledExit: false
+    stderr: StdioCollector { id: openUrlStderr; waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      handledExit = true
+      if (exitCode !== 0 || exitStatus !== 0) {
+        var detail = Sanitize.sanitizeText(openUrlStderr.text, Sanitize.MAX_ERROR_LEN)
+        if (detail === "") {
+          root.setBannerKey("error", "banner.openUrlFailed", {})
+        } else {
+          root.setBannerKey("error", "banner.error", { detail: detail })
+        }
+      }
+    }
+    onRunningChanged: {
+      if (!running && !handledExit) {
+        root.setBannerKey("error", "banner.openUrlFailed", {})
+      }
+    }
+  }
+
+  Process {
+    id: terminalProc
+    property bool handledExit: false
+    stderr: StdioCollector { id: terminalStderr; waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      handledExit = true
+      if (exitCode !== 0 || exitStatus !== 0) {
+        var detail = Sanitize.sanitizeText(terminalStderr.text, Sanitize.MAX_ERROR_LEN)
+        root.runTerminalFallback(detail)
+      } else {
+        root.pendingTerminalFallbackCmd = []
+      }
+    }
+    onRunningChanged: {
+      if (!running && !handledExit) {
+        root.runTerminalFallback("")
+      }
+    }
+  }
+
+  Process {
+    id: terminalFallbackProc
+    property bool handledExit: false
+    stderr: StdioCollector { id: terminalFallbackStderr; waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      handledExit = true
+      if (exitCode !== 0 || exitStatus !== 0) {
+        var detail = Sanitize.sanitizeText(terminalFallbackStderr.text, Sanitize.MAX_ERROR_LEN)
+        if (detail === "") {
+          root.setBannerKey("error", "banner.terminalFailed", {})
+        } else {
+          root.setBannerKey("error", "banner.error", { detail: detail })
+        }
+      }
+    }
+    onRunningChanged: {
+      if (!running && !handledExit) {
+        root.setBannerKey("error", "banner.terminalFailed", {})
+      }
+    }
+  }
+
+  Process {
+    id: notifyProc
+    property bool handledExit: false
+    onExited: function(exitCode, exitStatus) {
+      handledExit = true
+      if (exitCode !== 0 || exitStatus !== 0) {
+        root.runNotifyFallback()
+      } else {
+        root.pendingNotifyFallbackCmd = []
+      }
+    }
+    onRunningChanged: {
+      if (!running && !handledExit) {
+        root.runNotifyFallback()
+      }
+    }
+  }
+
+  Process {
+    id: notifyFallbackProc
   }
 
   WidgetButton {
@@ -519,8 +889,8 @@ BarWidget {
     tooltipText: Sanitize.neutralizeMarkup(root.rawTooltip, Sanitize.MAX_TOOLTIP_LEN)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        if (root.serverActive && root.inviteUrl !== "") {
-          root.copyInviteUrl()
+        if (root.inviteUrl !== "") {
+          root.copyInviteUrl(true)
         } else {
           root.popupOpen = !root.popupOpen
         }
@@ -536,502 +906,837 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(376))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
-    Column {
-      id: column
+    FocusScope {
+      id: popupFocusScope
       width: parent.width
-      spacing: Style.space(10)
+      implicitHeight: column.implicitHeight
+      height: implicitHeight
+      focus: root.popupOpen
 
-      // Header row: D20 icon + title + status pill + refresh button
-      Row {
-        id: headerRow
-        width: parent.width
-        spacing: Style.space(6)
-
-        PlainText {
-          id: headerIcon
-          text: "󱅕"
-          font.pixelSize: Style.font.icon
-          color: root.overallStatus === "running" ? Commons.Color.accent : root.popupText
-          anchors.verticalCenter: parent.verticalCenter
-        }
-
-        PlainText {
-          text: strings.t("title")
-          font.pixelSize: Style.font.subtitle
-          font.bold: true
-          horizontalAlignment: Text.AlignLeft
-          width: Math.max(0, headerRow.width - headerIcon.implicitWidth - statusPill.implicitWidth - refreshBtn.implicitWidth - headerRow.spacing * 3)
-          anchors.verticalCenter: parent.verticalCenter
-        }
-
-        BorderSurface {
-          id: statusPill
-          implicitWidth: pillText.implicitWidth + Style.space(14)
-          implicitHeight: pillText.implicitHeight + Style.space(6)
-          radius: Style.cornerRadius > 0 ? implicitHeight / 2 : 0
-          color: Util.alpha(root.statusAccent, 0.16)
-          borderSpec: Border.controlSpec("normal", root.statusAccent, root.statusAccent)
-          anchors.verticalCenter: parent.verticalCenter
-
-          PlainText {
-            id: pillText
-            anchors.centerIn: parent
-            text: root.overallLabel
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            color: root.statusAccent
-          }
-        }
-
-        Button {
-          id: refreshBtn
-          iconText: "󰑐"
-          iconSize: Style.font.body
-          iconSpinning: statusProc.running || root.isBusy
-          foreground: root.popupText
-          horizontalPadding: Style.space(6)
-          verticalPadding: Style.space(4)
-          tooltipText: Sanitize.neutralizeMarkup(strings.t("tooltip.refresh"), Sanitize.MAX_TOOLTIP_LEN)
-          anchors.verticalCenter: parent.verticalCenter
-          onClicked: root.refreshStatus(true)
-        }
+      Keys.onEscapePressed: function(event) {
+        root.close()
+        event.accepted = true
       }
 
-      // Status summary card
-      BorderSurface {
+      Column {
+        id: column
         width: parent.width
-        implicitHeight: summaryColumn.implicitHeight + Style.space(16)
-        height: implicitHeight
-        radius: Style.cornerRadius
-        color: Style.normalFillFor(root.popupText, Commons.Color.accent)
-        borderSpec: Border.controlSpec("normal", root.popupText, Commons.Color.accent)
+        spacing: Style.space(10)
 
-        Column {
-          id: summaryColumn
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(6)
-
-          // Server row
-          Row {
-            id: serverRow
-            width: parent.width
-            spacing: Style.space(8)
-
-            PlainText {
-              id: serverIcon
-              text: root.serverActive ? "󰒋" : "󰒏"
-              font.pixelSize: Style.font.body
-              color: root.serverRowColor
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: serverLabel
-              text: strings.t("row.server")
-              font.pixelSize: Style.font.bodySmall
-              color: root.popupMutedText
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              text: root.serverRowValue
-              font.pixelSize: Style.font.bodySmall
-              font.bold: root.serverActive
-              color: root.serverRowColor
-              horizontalAlignment: Text.AlignRight
-              width: Math.max(0, serverRow.width - serverIcon.implicitWidth - serverLabel.implicitWidth - serverRow.spacing * 2)
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
-
-          // Tunnel row
-          Row {
-            id: tunnelRow
-            width: parent.width
-            spacing: Style.space(8)
-
-            PlainText {
-              id: tunnelIconItem
-              text: root.tunnelIcon
-              font.pixelSize: Style.font.body
-              color: root.tunnelRowColor
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: tunnelLabel
-              text: strings.t("row.tunnel")
-              font.pixelSize: Style.font.bodySmall
-              color: root.popupMutedText
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              text: root.tunnelRowValue
-              font.pixelSize: Style.font.bodySmall
-              color: root.tunnelRowColor
-              horizontalAlignment: Text.AlignRight
-              width: Math.max(0, tunnelRow.width - tunnelIconItem.implicitWidth - tunnelLabel.implicitWidth - tunnelRow.spacing * 2)
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
-
-          // Watchdog row
-          Row {
-            id: watchdogRow
-            width: parent.width
-            spacing: Style.space(8)
-
-            PlainText {
-              id: watchdogIcon
-              text: root.watchdogRunning ? "󰕥" : "󰳈"
-              font.pixelSize: Style.font.body
-              color: root.watchdogRunning ? Commons.Color.accent : root.popupMutedText
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: watchdogLabel
-              text: strings.t("row.watchdog")
-              font.pixelSize: Style.font.bodySmall
-              color: root.popupMutedText
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              text: root.watchdogRowValue
-              font.pixelSize: Style.font.bodySmall
-              color: root.watchdogRunning ? root.popupText : root.popupMutedText
-              horizontalAlignment: Text.AlignRight
-              width: Math.max(0, watchdogRow.width - watchdogIcon.implicitWidth - watchdogLabel.implicitWidth - watchdogRow.spacing * 2)
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
-
-          // Gemini Agent row
-          Row {
-            id: agentRow
-            width: parent.width
-            spacing: Style.space(8)
-
-            PlainText {
-              id: agentIcon
-              text: root.agentActive ? "󰚩" : "󱙺"
-              font.pixelSize: Style.font.body
-              color: root.agentActive ? Commons.Color.accent : root.popupMutedText
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              id: agentLabel
-              text: strings.t("row.agent")
-              font.pixelSize: Style.font.bodySmall
-              color: root.popupMutedText
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            PlainText {
-              text: root.agentRowValue
-              font.pixelSize: Style.font.bodySmall
-              color: root.agentActive ? root.popupText : root.popupMutedText
-              horizontalAlignment: Text.AlignRight
-              width: Math.max(0, agentRow.width - agentIcon.implicitWidth - agentLabel.implicitWidth - agentRow.spacing * 2)
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
-
-          // Last Gemini diagnosis badge (shown when present)
-          BorderSurface {
-            visible: root.lastDiagnosis !== ""
-            width: parent.width
-            implicitHeight: diagText.implicitHeight + Style.space(8)
-            height: implicitHeight
-            radius: Style.cornerRadius
-            color: Util.alpha(Commons.Color.accent, 0.12)
-            borderSpec: Border.controlSpec("normal", Commons.Color.accent, Commons.Color.accent)
-
-            PlainText {
-              id: diagText
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(8)
-              anchors.rightMargin: Style.space(8)
-              text: Sanitize.sanitizeText(root.lastDiagnosis, Sanitize.MAX_TEXT_LEN)
-              font.pixelSize: Style.font.caption
-              color: root.popupText
-              wrapMode: Text.Wrap
-              maximumLineCount: 2
-            }
-          }
-
-          // Backups caption (shown when backups exist)
-          PlainText {
-            visible: root.backupsFooterText !== ""
-            width: parent.width
-            text: root.backupsFooterText
-            font.pixelSize: Style.font.caption
-            color: root.popupMutedText
-          }
-        }
-      }
-
-      // Action banner (smooth motion: 180ms in / 120ms out, scale 0.97..1, Style.easeOut)
-      BorderSurface {
-        id: resultBanner
-        readonly property bool shown: root.effectiveBannerText !== ""
-        property string lastText: ""
-        property color lastAccent: Commons.Color.accent
-        readonly property color activeAccent: shown ? root.bannerAccent : lastAccent
-        visible: shown || opacity > 0.01
-        clip: true
-        width: parent.width
-        implicitHeight: shown ? (bannerRow.implicitHeight + Style.space(12)) : 0
-        height: implicitHeight
-        radius: Style.cornerRadius
-        color: Util.alpha(activeAccent, 0.14)
-        borderSpec: Border.controlSpec("normal", activeAccent, activeAccent)
-        opacity: shown ? 1 : 0
-        scale: shown ? 1 : 0.97
-
-        onShownChanged: {
-          if (shown) {
-            lastText = root.effectiveBannerText
-            lastAccent = root.bannerAccent
-          }
-        }
-
-        Connections {
-          target: root
-          function onEffectiveBannerTextChanged() {
-            if (root.effectiveBannerText !== "") {
-              resultBanner.lastText = root.effectiveBannerText
-              resultBanner.lastAccent = root.bannerAccent
-            }
-          }
-          function onBannerAccentChanged() {
-            if (root.effectiveBannerText !== "") {
-              resultBanner.lastAccent = root.bannerAccent
-            }
-          }
-        }
-
-        Component.onCompleted: {
-          if (root.effectiveBannerText !== "") {
-            lastText = root.effectiveBannerText
-            lastAccent = root.bannerAccent
-          }
-        }
-
-        Behavior on implicitHeight {
-          NumberAnimation {
-            duration: Style.duration(resultBanner.shown ? 180 : 120)
-            easing.type: Easing.OutCubic
-          }
-        }
-
-        Behavior on opacity {
-          NumberAnimation {
-            duration: Style.duration(resultBanner.shown ? 180 : 120)
-            easing.type: Easing.OutCubic
-          }
-        }
-
-        Behavior on scale {
-          NumberAnimation {
-            duration: Style.duration(resultBanner.shown ? 180 : 120)
-            easing.type: Easing.Bezier
-            easing.bezierCurve: Style.easeOut
-          }
-        }
-
+        // Header row: D20 icon + title + status pill + refresh button
         Row {
-          id: bannerRow
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(6)
+          id: headerRow
+          width: parent.width
           spacing: Style.space(6)
 
           PlainText {
-            width: Math.max(0, bannerRow.width - closeBannerBtn.implicitWidth - bannerRow.spacing)
-            text: root.effectiveBannerText !== "" ? root.effectiveBannerText : resultBanner.lastText
-            font.pixelSize: Style.font.bodySmall
-            color: root.popupText
-            wrapMode: Text.Wrap
-            elide: Text.ElideNone
+            id: headerIcon
+            text: "󱅕"
+            font.pixelSize: Style.font.icon
+            color: root.overallStatus === "running" ? Commons.Color.accent : root.popupText
             anchors.verticalCenter: parent.verticalCenter
+          }
+
+          PlainText {
+            text: strings.t("title")
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            horizontalAlignment: root.leadingAlign
+            width: Math.max(0, headerRow.width - headerIcon.implicitWidth - statusPill.implicitWidth - refreshBtn.implicitWidth - headerRow.spacing * 3)
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          BorderSurface {
+            id: statusPill
+            implicitWidth: pillText.implicitWidth + Style.space(14)
+            implicitHeight: pillText.implicitHeight + Style.space(6)
+            radius: Style.cornerRadius > 0 ? implicitHeight / 2 : 0
+            color: Util.alpha(root.statusAccent, 0.16)
+            borderSpec: Border.controlSpec("normal", root.statusAccent, root.statusAccent)
+            anchors.verticalCenter: parent.verticalCenter
+
+            PlainText {
+              id: pillText
+              anchors.centerIn: parent
+              text: root.overallLabel
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              color: root.statusAccent
+            }
           }
 
           Button {
-            id: closeBannerBtn
-            iconText: "󰅖"
-            iconSize: Style.font.bodySmall
+            id: refreshBtn
+            iconText: "󰑐"
+            iconSize: Style.font.body
+            iconSpinning: statusProc.running || root.isBusy
             foreground: root.popupText
-            horizontalPadding: Style.space(4)
+            horizontalPadding: Style.space(6)
             verticalPadding: Style.space(4)
-            tooltipText: Sanitize.neutralizeMarkup(strings.t("tooltip.dismiss"), Sanitize.MAX_TOOLTIP_LEN)
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            tooltipText: Sanitize.neutralizeMarkup(strings.t("tooltip.refresh"), Sanitize.MAX_TOOLTIP_LEN)
             anchors.verticalCenter: parent.verticalCenter
-            onClicked: root.clearBanner()
+            onClicked: root.refreshStatus(true)
           }
         }
-      }
 
-      PanelSeparator {
-        width: parent.width
-        foreground: root.popupText
-      }
+        // Status summary card
+        BorderSurface {
+          width: parent.width
+          implicitHeight: summaryColumn.implicitHeight + Style.space(16)
+          height: implicitHeight
+          radius: Style.cornerRadius
+          color: Style.normalFillFor(root.popupText, Commons.Color.accent)
+          borderSpec: Border.controlSpec("normal", root.popupText, Commons.Color.accent)
 
-      // Primary server controls: Start/Stop + Restart (when running/degraded)
-      Row {
-        id: serverControlsRow
-        width: parent.width
-        spacing: Style.space(8)
+          Column {
+            id: summaryColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            spacing: Style.space(6)
 
-        Button {
-          id: serverToggleBtn
-          width: restartBtn.visible
-            ? Math.max(0, serverControlsRow.width - restartBtn.implicitWidth - serverControlsRow.spacing)
-            : serverControlsRow.width
-          iconText: root.serverActive ? "󰓛" : "󰐊"
-          text: {
-            if (root.activeOperation === "start") return strings.t("action.starting")
-            if (root.activeOperation === "stop") return strings.t("action.stopping")
-            return root.serverActive ? strings.t("action.stopServer") : strings.t("action.startServer")
+            // Server row
+            Row {
+              id: serverRow
+              width: parent.width
+              spacing: Style.space(8)
+
+              PlainText {
+                id: serverIcon
+                text: root.serverActive ? "󰒋" : "󰒏"
+                font.pixelSize: Style.font.body
+                color: root.serverRowColor
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                id: serverLabel
+                text: strings.t("row.server")
+                font.pixelSize: Style.font.bodySmall
+                color: root.popupMutedText
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                text: root.serverRowValue
+                font.pixelSize: Style.font.bodySmall
+                font.bold: root.serverActive
+                color: root.serverRowColor
+                horizontalAlignment: root.trailingAlign
+                width: Math.max(0, serverRow.width - serverIcon.implicitWidth - serverLabel.implicitWidth - serverRow.spacing * 2)
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            // Tunnel row (click-to-copy with full-URL tooltip when connected)
+            Item {
+              id: tunnelRowContainer
+              width: parent.width
+              implicitHeight: tunnelRow.implicitHeight
+              height: implicitHeight
+
+              Rectangle {
+                anchors.fill: parent
+                anchors.margins: -Style.space(2)
+                radius: Style.cornerRadius
+                color: tunnelRowMouse.containsMouse && root.safePublicUrl !== ""
+                  ? Util.alpha(Commons.Color.accent, 0.14)
+                  : "transparent"
+                Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+              }
+
+              Row {
+                id: tunnelRow
+                width: parent.width
+                spacing: Style.space(8)
+
+                PlainText {
+                  id: tunnelIconItem
+                  text: root.tunnelIcon
+                  font.pixelSize: Style.font.body
+                  color: root.tunnelRowColor
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  id: tunnelLabel
+                  text: strings.t("row.tunnel")
+                  font.pixelSize: Style.font.bodySmall
+                  color: root.popupMutedText
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  text: root.tunnelRowValue
+                  font.pixelSize: Style.font.bodySmall
+                  color: tunnelRowMouse.containsMouse && root.safePublicUrl !== ""
+                    ? Commons.Color.accent
+                    : root.tunnelRowColor
+                  horizontalAlignment: root.trailingAlign
+                  width: Math.max(0, tunnelRow.width - tunnelIconItem.implicitWidth - tunnelLabel.implicitWidth - tunnelRow.spacing * 2)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              MouseArea {
+                id: tunnelRowMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                enabled: root.safePublicUrl !== "" && root.activeOperation === ""
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.copyInviteUrl(false)
+              }
+
+              PanelToolTip {
+                visible: tunnelRowMouse.containsMouse && root.safePublicUrl !== ""
+                text: Sanitize.neutralizeMarkup(
+                  Sanitize.formatTemplate(strings.t("tooltip.copyTunnelUrl"), [root.safePublicUrl]),
+                  Sanitize.MAX_TOOLTIP_LEN
+                )
+              }
+            }
+
+            // Watchdog row
+            Row {
+              id: watchdogRow
+              width: parent.width
+              spacing: Style.space(8)
+
+              PlainText {
+                id: watchdogIcon
+                text: root.watchdogRunning ? "󰕥" : "󰳈"
+                font.pixelSize: Style.font.body
+                color: root.watchdogRunning ? Commons.Color.accent : root.popupMutedText
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                id: watchdogLabel
+                text: strings.t("row.watchdog")
+                font.pixelSize: Style.font.bodySmall
+                color: root.popupMutedText
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                text: root.watchdogRowValue
+                font.pixelSize: Style.font.bodySmall
+                color: root.watchdogRunning ? root.popupText : root.popupMutedText
+                horizontalAlignment: root.trailingAlign
+                width: Math.max(0, watchdogRow.width - watchdogIcon.implicitWidth - watchdogLabel.implicitWidth - watchdogRow.spacing * 2)
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            // Gemini Agent row
+            Row {
+              id: agentRow
+              width: parent.width
+              spacing: Style.space(8)
+
+              PlainText {
+                id: agentIcon
+                text: root.agentActive ? "󰚩" : "󱙺"
+                font.pixelSize: Style.font.body
+                color: root.agentActive ? Commons.Color.accent : root.popupMutedText
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                id: agentLabel
+                text: strings.t("row.agent")
+                font.pixelSize: Style.font.bodySmall
+                color: root.popupMutedText
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              PlainText {
+                text: root.agentRowValue
+                font.pixelSize: Style.font.bodySmall
+                color: root.agentActive ? root.popupText : root.popupMutedText
+                horizontalAlignment: root.trailingAlign
+                width: Math.max(0, agentRow.width - agentIcon.implicitWidth - agentLabel.implicitWidth - agentRow.spacing * 2)
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            // Contextual setup hint when credentials are not configured
+            BorderSurface {
+              visible: !root.credentialsConfigured && !root.serverActive
+              width: parent.width
+              implicitHeight: setupHintRow.implicitHeight + Style.space(12)
+              height: implicitHeight
+              radius: Style.cornerRadius
+              color: Util.alpha(Commons.Color.warning, 0.12)
+              borderSpec: Border.controlSpec("normal", Commons.Color.warning, Commons.Color.warning)
+
+              Row {
+                id: setupHintRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(6)
+                spacing: Style.space(8)
+
+                PlainText {
+                  width: Math.max(0, setupHintRow.width - setupBtn.implicitWidth - setupHintRow.spacing)
+                  text: strings.t("setup.hint")
+                  font.pixelSize: Style.font.caption
+                  color: root.popupText
+                  horizontalAlignment: root.leadingAlign
+                  wrapMode: Text.Wrap
+                  elide: Text.ElideNone
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Button {
+                  id: setupBtn
+                  iconText: "󰒓"
+                  text: strings.t("action.setup")
+                  fontSize: Style.font.caption
+                  iconSize: Style.font.bodySmall
+                  foreground: root.popupText
+                  accent: Commons.Color.warning
+                  bordered: true
+                  horizontalPadding: Style.space(8)
+                  verticalPadding: Style.space(4)
+                  focusable: true
+                  activeFocusOnTab: visible && enabled
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: root.openSetupTerminal()
+                }
+              }
+            }
+
+            // Degraded / error detail box with contextual Diagnose & Logs actions
+            BorderSurface {
+              visible: root.hasProblem
+              width: parent.width
+              implicitHeight: problemCol.implicitHeight + Style.space(12)
+              height: implicitHeight
+              radius: Style.cornerRadius
+              color: Util.alpha(root.problemAccent, 0.12)
+              borderSpec: Border.controlSpec("normal", root.problemAccent, root.problemAccent)
+
+              Column {
+                id: problemCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                spacing: Style.space(6)
+
+                PlainText {
+                  visible: root.serverError !== ""
+                  width: parent.width
+                  text: Sanitize.formatTemplate(strings.t("error.serverDetail"), [root.serverError])
+                  font.pixelSize: Style.font.caption
+                  color: root.popupText
+                  horizontalAlignment: root.leadingAlign
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 3
+                }
+
+                PlainText {
+                  visible: root.tunnelError !== ""
+                  width: parent.width
+                  text: Sanitize.formatTemplate(strings.t("error.tunnelDetail"), [root.tunnelError])
+                  font.pixelSize: Style.font.caption
+                  color: root.popupText
+                  horizontalAlignment: root.leadingAlign
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 3
+                }
+
+                PlainText {
+                  visible: root.lastIncident !== ""
+                  width: parent.width
+                  text: Sanitize.formatTemplate(strings.t("error.incidentDetail"), [root.lastIncident])
+                  font.pixelSize: Style.font.caption
+                  color: root.popupMutedText
+                  horizontalAlignment: root.leadingAlign
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 2
+                }
+
+                Row {
+                  id: problemActionsRow
+                  width: parent.width
+                  spacing: Style.space(6)
+                  readonly property real halfWidth: Math.floor((width - spacing) / 2)
+
+                  Button {
+                    id: diagnoseBtn
+                    width: problemActionsRow.halfWidth
+                    iconText: "󰚩"
+                    text: root.activeOperation === "diagnose" ? strings.t("action.diagnosing") : strings.t("action.diagnose")
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.bodySmall
+                    foreground: root.popupText
+                    accent: root.problemAccent
+                    bordered: true
+                    horizontalPadding: Style.space(6)
+                    verticalPadding: Style.space(4)
+                    focusable: true
+                    activeFocusOnTab: visible && enabled
+                    enabled: root.activeOperation === ""
+                    opacity: enabled ? 1.0 : 0.5
+                    onClicked: root.runDiagnose()
+                  }
+
+                  Button {
+                    id: logsBtn
+                    width: Math.max(0, problemActionsRow.width - problemActionsRow.halfWidth - problemActionsRow.spacing)
+                    iconText: "󰌱"
+                    text: strings.t("action.logs")
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.bodySmall
+                    foreground: root.popupText
+                    bordered: true
+                    horizontalPadding: Style.space(6)
+                    verticalPadding: Style.space(4)
+                    focusable: true
+                    activeFocusOnTab: visible && enabled
+                    onClicked: root.openLogsTerminal()
+                  }
+                }
+              }
+            }
+
+            // Last Gemini diagnosis badge (clickable to expand/collapse + open agent)
+            BorderSurface {
+              id: diagnosisCard
+              visible: root.lastDiagnosis !== ""
+              width: parent.width
+              implicitHeight: diagCol.implicitHeight + Style.space(10)
+              height: implicitHeight
+              radius: Style.cornerRadius
+              color: diagMouse.containsMouse
+                ? Util.alpha(Commons.Color.accent, 0.18)
+                : Util.alpha(Commons.Color.accent, 0.12)
+              borderSpec: Border.controlSpec("normal", Commons.Color.accent, Commons.Color.accent)
+
+              Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+              Column {
+                id: diagCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                spacing: Style.space(6)
+
+                Item {
+                  width: parent.width
+                  implicitHeight: diagText.implicitHeight
+                  height: implicitHeight
+
+                  PlainText {
+                    id: diagText
+                    width: parent.width
+                    text: Sanitize.sanitizeText(root.lastDiagnosis, Sanitize.MAX_TEXT_LEN)
+                    font.pixelSize: Style.font.caption
+                    color: root.popupText
+                    horizontalAlignment: root.leadingAlign
+                    wrapMode: Text.Wrap
+                    elide: root.diagnosisExpanded ? Text.ElideNone : Text.ElideRight
+                    maximumLineCount: root.diagnosisExpanded ? 12 : 2
+                  }
+
+                  MouseArea {
+                    id: diagMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.diagnosisExpanded = !root.diagnosisExpanded
+                  }
+
+                  PanelToolTip {
+                    visible: diagMouse.containsMouse && root.lastDiagnosis !== ""
+                    text: Sanitize.neutralizeMarkup(strings.t("tooltip.toggleDiagnosis"), Sanitize.MAX_TOOLTIP_LEN)
+                  }
+                }
+
+                Button {
+                  id: diagOpenAgentBtn
+                  visible: root.diagnosisExpanded
+                  width: parent.width
+                  iconText: "󰆍"
+                  text: root.activeOperation === "agentOpen"
+                    ? strings.t("action.openingAgent")
+                    : strings.t("action.openAgentFromDiag")
+                  fontSize: Style.font.caption
+                  iconSize: Style.font.bodySmall
+                  foreground: root.popupText
+                  accent: Commons.Color.accent
+                  bordered: true
+                  horizontalPadding: Style.space(6)
+                  verticalPadding: Style.space(4)
+                  focusable: true
+                  activeFocusOnTab: visible && enabled
+                  enabled: root.activeOperation === ""
+                  opacity: enabled ? 1.0 : 0.5
+                  onClicked: root.openAgentTerminal()
+                }
+              }
+            }
+
+            // Backups caption (shown when backups exist)
+            PlainText {
+              visible: root.backupsFooterText !== ""
+              width: parent.width
+              text: root.backupsFooterText
+              font.pixelSize: Style.font.caption
+              color: root.popupMutedText
+              horizontalAlignment: root.leadingAlign
+            }
           }
-          foreground: root.popupText
-          accent: root.serverActive ? Commons.Color.urgent : Commons.Color.accent
-          bordered: true
-          selected: !root.serverActive
-          enabled: root.activeOperation === ""
-          opacity: enabled ? 1.0 : 0.5
-          onClicked: root.toggleServer()
         }
 
-        Button {
-          id: restartBtn
-          visible: root.canRestart
-          iconText: "󰜉"
-          text: root.activeOperation === "restart" ? strings.t("action.restarting") : strings.t("action.restart")
-          foreground: root.popupText
-          bordered: true
-          enabled: root.activeOperation === ""
-          opacity: enabled ? 1.0 : 0.5
-          onClicked: root.restartServer()
+        // Action banner (smooth motion: 180ms in / 120ms out, scale 0.97..1, Style.easeOut)
+        BorderSurface {
+          id: resultBanner
+          readonly property bool shown: root.effectiveBannerText !== ""
+          property string lastText: ""
+          property color lastAccent: Commons.Color.accent
+          readonly property color activeAccent: shown ? root.bannerAccent : lastAccent
+          visible: shown || opacity > 0.01
+          clip: true
+          width: parent.width
+          implicitHeight: shown ? (bannerRow.implicitHeight + Style.space(12)) : 0
+          height: implicitHeight
+          radius: Style.cornerRadius
+          color: Util.alpha(activeAccent, 0.14)
+          borderSpec: Border.controlSpec("normal", activeAccent, activeAccent)
+          opacity: shown ? 1 : 0
+          scale: shown ? 1 : 0.97
+
+          onShownChanged: {
+            if (shown) {
+              lastText = root.effectiveBannerText
+              lastAccent = root.bannerAccent
+            }
+          }
+
+          Connections {
+            target: root
+            function onEffectiveBannerTextChanged() {
+              if (root.effectiveBannerText !== "") {
+                resultBanner.lastText = root.effectiveBannerText
+                resultBanner.lastAccent = root.bannerAccent
+              }
+            }
+            function onBannerAccentChanged() {
+              if (root.effectiveBannerText !== "") {
+                resultBanner.lastAccent = root.bannerAccent
+              }
+            }
+          }
+
+          Component.onCompleted: {
+            if (root.effectiveBannerText !== "") {
+              lastText = root.effectiveBannerText
+              lastAccent = root.bannerAccent
+            }
+          }
+
+          Behavior on implicitHeight {
+            NumberAnimation {
+              duration: Style.duration(resultBanner.shown ? 180 : 120)
+              easing.type: Easing.OutCubic
+            }
+          }
+
+          Behavior on opacity {
+            NumberAnimation {
+              duration: Style.duration(resultBanner.shown ? 180 : 120)
+              easing.type: Easing.OutCubic
+            }
+          }
+
+          Behavior on scale {
+            NumberAnimation {
+              duration: Style.duration(resultBanner.shown ? 180 : 120)
+              easing.type: Easing.Bezier
+              easing.bezierCurve: Style.easeOut
+            }
+          }
+
+          Row {
+            id: bannerRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(6)
+            spacing: Style.space(6)
+
+            PlainText {
+              width: Math.max(0, bannerRow.width - closeBannerBtn.implicitWidth - bannerRow.spacing)
+              text: root.effectiveBannerText !== "" ? root.effectiveBannerText : resultBanner.lastText
+              font.pixelSize: Style.font.bodySmall
+              color: root.popupText
+              horizontalAlignment: root.leadingAlign
+              wrapMode: Text.Wrap
+              elide: Text.ElideNone
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Button {
+              id: closeBannerBtn
+              iconText: "󰅖"
+              iconSize: Style.font.bodySmall
+              foreground: root.popupText
+              horizontalPadding: Style.space(4)
+              verticalPadding: Style.space(4)
+              focusable: true
+              activeFocusOnTab: visible && enabled && resultBanner.shown
+              tooltipText: Sanitize.neutralizeMarkup(strings.t("tooltip.dismiss"), Sanitize.MAX_TOOLTIP_LEN)
+              anchors.verticalCenter: parent.verticalCenter
+              onClicked: root.clearBanner()
+            }
+          }
         }
-      }
 
-      // Watchdog toggle button
-      Button {
-        width: parent.width
-        iconText: root.watchdogRunning ? "󰕥" : "󰳈"
-        text: root.watchdogRunning ? strings.t("action.watchdogOn") : strings.t("action.watchdogOff")
-        foreground: root.popupText
-        accent: Commons.Color.accent
-        bordered: true
-        selected: root.watchdogRunning
-        enabled: root.activeOperation === ""
-        opacity: enabled ? 1.0 : 0.5
-        onClicked: root.toggleWatchdog()
-      }
+        PanelSeparator {
+          width: parent.width
+          foreground: root.popupText
+        }
 
-      // Gemini Agent toggle + Open terminal button (when active)
-      Row {
-        id: agentControlsRow
-        width: parent.width
-        spacing: Style.space(8)
+        // Primary server controls: Start/Stop + Restart (2-click confirm on destructive ops)
+        // Proportional clamped widths keep both buttons readable in pt-BR/da during confirmation.
+        Row {
+          id: serverControlsRow
+          width: parent.width
+          spacing: Style.space(8)
+          readonly property real availWidth: Math.max(0, width - spacing)
+          readonly property real totalNatural: Math.max(1, serverToggleBtn.implicitWidth + restartBtn.implicitWidth)
+          readonly property real toggleWidth: restartBtn.visible
+            ? Math.max(
+              Math.floor(availWidth * 0.35),
+              Math.min(
+                Math.floor(availWidth * 0.68),
+                Math.floor(availWidth * (serverToggleBtn.implicitWidth / totalNatural))
+              )
+            )
+            : width
+          readonly property real restartWidth: restartBtn.visible
+            ? Math.max(0, availWidth - toggleWidth)
+            : 0
 
+          Button {
+            id: serverToggleBtn
+            width: serverControlsRow.toggleWidth
+            iconText: root.serverActive ? "󰓛" : "󰐊"
+            text: {
+              if (root.activeOperation === "start") return strings.t("action.starting")
+              if (root.activeOperation === "stop") return strings.t("action.stopping")
+              if (root.serverActive && root.pendingConfirmOp === "stop") {
+                if (root.activeUsers > 0) {
+                  return Sanitize.formatTemplate(
+                    strings.tn("action.confirmStopPlayers", root.activeUsers),
+                    [Commons.I18n.formatNumber(root.activeUsers, 0)]
+                  )
+                }
+                return strings.t("action.confirmStop")
+              }
+              return root.serverActive ? strings.t("action.stopServer") : strings.t("action.startServer")
+            }
+            foreground: root.popupText
+            accent: root.serverActive ? Commons.Color.urgent : Commons.Color.accent
+            bordered: true
+            selected: (!root.serverActive && root.credentialsConfigured) || root.pendingConfirmOp === "stop"
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            enabled: root.activeOperation === "" && (root.serverActive || root.credentialsConfigured)
+            opacity: enabled ? 1.0 : 0.5
+            onClicked: root.toggleServer()
+          }
+
+          Button {
+            id: restartBtn
+            visible: root.canRestart
+            width: serverControlsRow.restartWidth
+            iconText: "󰜉"
+            text: {
+              if (root.activeOperation === "restart") return strings.t("action.restarting")
+              if (root.pendingConfirmOp === "restart") {
+                if (root.activeUsers > 0) {
+                  return Sanitize.formatTemplate(
+                    strings.tn("action.confirmRestartPlayers", root.activeUsers),
+                    [Commons.I18n.formatNumber(root.activeUsers, 0)]
+                  )
+                }
+                return strings.t("action.confirmRestart")
+              }
+              return strings.t("action.restart")
+            }
+            foreground: root.popupText
+            accent: root.pendingConfirmOp === "restart" ? Commons.Color.warning : Commons.Color.accent
+            bordered: true
+            selected: root.pendingConfirmOp === "restart"
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            enabled: root.activeOperation === ""
+            opacity: enabled ? 1.0 : 0.5
+            onClicked: root.restartServer()
+          }
+        }
+
+        // Watchdog toggle button
         Button {
-          width: openAgentBtn.visible
-            ? Math.max(0, agentControlsRow.width - openAgentBtn.implicitWidth - agentControlsRow.spacing)
-            : agentControlsRow.width
-          iconText: root.agentActive ? "󰚩" : "󱙺"
-          text: root.agentActive ? strings.t("action.agentOn") : strings.t("action.agentOff")
+          id: watchdogBtn
+          width: parent.width
+          iconText: root.watchdogRunning ? "󰕥" : "󰳈"
+          text: root.activeOperation === "watchdog"
+            ? strings.t("action.updatingWatchdog")
+            : (root.watchdogRunning ? strings.t("action.watchdogOn") : strings.t("action.watchdogOff"))
           foreground: root.popupText
           accent: Commons.Color.accent
           bordered: true
-          selected: root.agentActive
+          selected: root.watchdogRunning
+          focusable: true
+          activeFocusOnTab: visible && enabled
           enabled: root.activeOperation === ""
           opacity: enabled ? 1.0 : 0.5
-          onClicked: root.toggleAgent()
+          onClicked: root.toggleWatchdog()
         }
 
-        Button {
-          id: openAgentBtn
-          visible: root.agentActive
-          iconText: "󰆍"
-          text: strings.t("action.agentOpen")
-          foreground: root.popupText
-          bordered: true
-          enabled: root.activeOperation === ""
-          opacity: enabled ? 1.0 : 0.5
-          onClicked: root.openAgentTerminal()
-        }
-      }
+        // Gemini Agent toggle + Open terminal button (when active)
+        Row {
+          id: agentControlsRow
+          width: parent.width
+          spacing: Style.space(8)
 
-      PanelSeparator {
-        width: parent.width
-        foreground: root.popupText
-      }
+          Button {
+            id: agentToggleBtn
+            width: openAgentBtn.visible
+              ? Math.max(0, agentControlsRow.width - openAgentBtn.implicitWidth - agentControlsRow.spacing)
+              : agentControlsRow.width
+            iconText: root.agentActive ? "󰚩" : "󱙺"
+            text: root.activeOperation === "agent"
+              ? strings.t("action.updatingAgent")
+              : (root.agentActive ? strings.t("action.agentOn") : strings.t("action.agentOff"))
+            foreground: root.popupText
+            accent: Commons.Color.accent
+            bordered: true
+            selected: root.agentActive
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            enabled: root.activeOperation === ""
+            opacity: enabled ? 1.0 : 0.5
+            onClicked: root.toggleAgent()
+          }
 
-      // Session utilities row: Copy URL, Open, Backup
-      Row {
-        id: utilsRow
-        width: parent.width
-        spacing: Style.space(6)
-        readonly property real cellWidth: Math.floor((width - spacing * 2) / 3)
-
-        Button {
-          width: utilsRow.cellWidth
-          iconText: "󰆏"
-          text: strings.t("action.copyUrl")
-          fontSize: Style.font.bodySmall
-          iconSize: Style.font.body
-          foreground: root.popupText
-          bordered: true
-          horizontalPadding: Style.space(6)
-          verticalPadding: Style.space(5)
-          enabled: root.inviteUrl !== "" && root.activeOperation === ""
-          opacity: enabled ? 1.0 : 0.45
-          onClicked: root.copyInviteUrl()
-        }
-
-        Button {
-          width: utilsRow.cellWidth
-          iconText: "󰏌"
-          text: strings.t("action.openUrl")
-          fontSize: Style.font.bodySmall
-          iconSize: Style.font.body
-          foreground: root.popupText
-          bordered: true
-          horizontalPadding: Style.space(6)
-          verticalPadding: Style.space(5)
-          enabled: root.inviteUrl !== "" && root.activeOperation === ""
-          opacity: enabled ? 1.0 : 0.45
-          onClicked: root.openInviteUrl()
+          Button {
+            id: openAgentBtn
+            visible: root.agentActive
+            iconText: "󰆍"
+            text: root.activeOperation === "agentOpen"
+              ? strings.t("action.openingAgent")
+              : strings.t("action.agentOpen")
+            foreground: root.popupText
+            bordered: true
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            enabled: root.activeOperation === ""
+            opacity: enabled ? 1.0 : 0.5
+            onClicked: root.openAgentTerminal()
+          }
         }
 
-        Button {
-          width: Math.max(0, utilsRow.width - utilsRow.cellWidth * 2 - utilsRow.spacing * 2)
-          iconText: "󰁯"
-          text: root.activeOperation === "backup" ? strings.t("action.backingUp") : strings.t("action.backup")
-          fontSize: Style.font.bodySmall
-          iconSize: Style.font.body
+        PanelSeparator {
+          width: parent.width
           foreground: root.popupText
-          bordered: true
-          horizontalPadding: Style.space(6)
-          verticalPadding: Style.space(5)
-          enabled: root.activeOperation === ""
-          opacity: enabled ? 1.0 : 0.45
-          onClicked: root.createBackup()
+        }
+
+        // Session utilities row: Copy Invite URL, Open Local GM URL, Backup
+        // Proportional sizing ensures long localized strings (e.g. Danish) never clip.
+        Row {
+          id: utilsRow
+          width: parent.width
+          spacing: Style.space(6)
+          readonly property real availWidth: Math.max(0, width - spacing * 2)
+          readonly property real totalNatural: Math.max(1, copyBtn.implicitWidth + openBtn.implicitWidth + backupBtn.implicitWidth)
+          readonly property real copyWidth: Math.floor(availWidth * (copyBtn.implicitWidth / totalNatural))
+          readonly property real openWidth: Math.floor(availWidth * (openBtn.implicitWidth / totalNatural))
+          readonly property real backupWidth: Math.max(0, availWidth - copyWidth - openWidth)
+
+          Button {
+            id: copyBtn
+            width: utilsRow.copyWidth
+            iconText: "󰆏"
+            text: root.activeOperation === "copy" ? strings.t("action.copyingUrl") : strings.t("action.copyUrl")
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.body
+            foreground: root.popupText
+            bordered: true
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(5)
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            tooltipText: root.inviteUrl !== ""
+              ? Sanitize.neutralizeMarkup(
+                Sanitize.formatTemplate(strings.t("tooltip.copyInvite"), [root.inviteUrl]),
+                Sanitize.MAX_TOOLTIP_LEN
+              )
+              : ""
+            enabled: root.inviteUrl !== "" && root.activeOperation === ""
+            opacity: enabled ? 1.0 : 0.45
+            onClicked: root.copyInviteUrl(false)
+          }
+
+          Button {
+            id: openBtn
+            width: utilsRow.openWidth
+            iconText: "󰏌"
+            text: strings.t("action.openUrl")
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.body
+            foreground: root.popupText
+            bordered: true
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(5)
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            tooltipText: root.gmUrl !== ""
+              ? Sanitize.neutralizeMarkup(
+                Sanitize.formatTemplate(strings.t("tooltip.openLocal"), [root.gmUrl]),
+                Sanitize.MAX_TOOLTIP_LEN
+              )
+              : ""
+            enabled: root.gmUrl !== "" && root.activeOperation === ""
+            opacity: enabled ? 1.0 : 0.45
+            onClicked: root.openGmUrl()
+          }
+
+          Button {
+            id: backupBtn
+            width: utilsRow.backupWidth
+            iconText: "󰁯"
+            text: root.activeOperation === "backup" ? strings.t("action.backingUp") : strings.t("action.backup")
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.body
+            foreground: root.popupText
+            bordered: true
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(5)
+            focusable: true
+            activeFocusOnTab: visible && enabled
+            enabled: root.activeOperation === ""
+            opacity: enabled ? 1.0 : 0.45
+            onClicked: root.createBackup()
+          }
         }
       }
     }
