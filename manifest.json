@@ -4,7 +4,8 @@
   "name": "FoundryVTT Control",
   "version": "1.2.0",
   "author": "anansi",
-  "description": "Control a local Podman FoundryVTT server, Cloudflare tunnel, watchdog, and Gemini operator agent",
+  "license": "MIT",
+  "description": "Control a local rootless Podman FoundryVTT server from the Omarchy bar. Start, stop, or restart with 2-click session safety, monitor active players and memory pressure, copy player invite links or open Foundry locally, trigger backups, toggle the watchdog, and view structured Gemini diagnostics in en, pt-BR, and da.",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "FoundryVTT Control",
-    "description": "Control a local Podman FoundryVTT server, Cloudflare tunnel, watchdog, and Gemini operator agent",
+    "description": "Control a local rootless Podman FoundryVTT server from the Omarchy bar. Start, stop, or restart with 2-click session safety, monitor active players and memory pressure, copy player invite links or open Foundry locally, trigger backups, toggle the watchdog, and view structured Gemini diagnostics in en, pt-BR, and da.",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "tray"
