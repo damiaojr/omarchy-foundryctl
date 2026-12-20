@@ -61,6 +61,9 @@ BarWidget {
   property string bannerKey: ""
   property var bannerParams: ({})
   property string foundryctlBin: "foundryctl"
+  property string cliVersion: ""
+  property bool cliVersionCompatible: true
+  property bool cliVersionChecked: false
   property string pendingToggleTarget: ""
   property bool statusRefreshManual: false
   property bool stateLoaded: false
@@ -70,7 +73,6 @@ BarWidget {
   property bool diagnosisExpanded: false
   property bool copyTriggeredFromTray: false
   property bool copyFlashActive: false
-  property var pendingTerminalFallbackCmd: []
   property var pendingNotifyFallbackCmd: []
 
   readonly property bool isBusy: root.activeOperation !== "" || root.overallStatus === "starting"
@@ -274,6 +276,12 @@ BarWidget {
       if (root.bannerKey === "banner.backupCreatedId") {
         return Sanitize.formatTemplate(strings.t("banner.backupCreatedId"), [p.id || ""])
       }
+      if (root.bannerKey === "banner.cliVersionMismatch") {
+        return Sanitize.formatTemplate(
+          strings.t("banner.cliVersionMismatch"),
+          [p.installed || "", p.expected || Sanitize.EXPECTED_CLI_VERSION]
+        )
+      }
       return strings.t(root.bannerKey)
     }
     return Sanitize.sanitizeText(root.bannerMessage, Sanitize.MAX_ERROR_LEN)
@@ -356,13 +364,133 @@ BarWidget {
     copyFlashTimer.restart()
   }
 
+  function actionDeadlineMs(opName) {
+    if (opName === "diagnose") return 95000
+    if (opName === "copy"
+      || opName === "watchdog"
+      || opName === "agent"
+      || opName === "agentOpen"
+      || opName === "agent-open") {
+      return 15000
+    }
+    return 45000
+  }
+
+  function resetProcessState(proc, killTimer) {
+    if (killTimer) killTimer.stop()
+    proc._stdoutBuf = ""
+    proc._stderrBuf = ""
+    proc.outputOverflow = false
+    proc.timedOut = false
+    proc.handledExit = false
+  }
+
+  function terminateProcess(proc, killTimer) {
+    if (!proc || !proc.running) return
+    try {
+      proc.signal(15)
+    } catch (e) {}
+    if (killTimer) {
+      killTimer.restart()
+    }
+  }
+
+  function escalateKill(proc) {
+    if (!proc || !proc.running) return
+    try {
+      proc.signal(9)
+    } catch (e) {}
+    proc.running = false
+  }
+
+  function appendBoundedChunk(proc, isStdout, chunk, maxChars, timeoutTimer, killTimer, onOverflowFn) {
+    if (!proc || proc.outputOverflow || proc.timedOut || proc.handledExit) return
+    var s = chunk === null || chunk === undefined ? "" : String(chunk)
+    var current = isStdout ? proc._stdoutBuf : proc._stderrBuf
+    if (current.length + s.length > maxChars) {
+      proc.outputOverflow = true
+      if (timeoutTimer) timeoutTimer.stop()
+      if (typeof onOverflowFn === "function") {
+        onOverflowFn()
+      } else {
+        terminateProcess(proc, killTimer)
+      }
+      return
+    }
+    if (isStdout) {
+      proc._stdoutBuf = current + s
+    } else {
+      proc._stderrBuf = current + s
+    }
+  }
+
+  function abortVersionProcess(reason) {
+    if (versionProc.handledExit) return
+    versionProc.handledExit = true
+    versionTimeoutTimer.stop()
+    if (reason === "timedOut") {
+      versionProc.timedOut = true
+    } else {
+      versionProc.outputOverflow = true
+    }
+    terminateProcess(versionProc, versionKillTimer)
+  }
+
+  function abortStatusProcess(reason) {
+    if (statusProc.handledExit) return
+    statusProc.handledExit = true
+    statusTimeoutTimer.stop()
+    if (reason === "timedOut") {
+      statusProc.timedOut = true
+    } else {
+      statusProc.outputOverflow = true
+    }
+    var manual = root.statusRefreshManual
+    root.statusRefreshManual = false
+    terminateProcess(statusProc, statusKillTimer)
+    if (manual) {
+      root.setBannerKey("error", reason === "timedOut" ? "banner.timedOut" : "banner.outputTooLarge", {})
+    }
+  }
+
+  function abortActionProcess(reason) {
+    if (actionProc.handledExit) return
+    actionProc.handledExit = true
+    actionTimeoutTimer.stop()
+    if (reason === "timedOut") {
+      actionProc.timedOut = true
+    } else {
+      actionProc.outputOverflow = true
+    }
+    var wasCopy = root.activeOperation === "copy"
+    var fromTray = root.copyTriggeredFromTray
+    root.activeOperation = ""
+    root.pendingToggleTarget = ""
+    root.copyTriggeredFromTray = false
+    terminateProcess(actionProc, actionKillTimer)
+    var key = reason === "timedOut" ? "banner.timedOut" : "banner.outputTooLarge"
+    root.setBannerKey("error", key, {})
+    if (wasCopy && fromTray && !root.popupOpen) {
+      root.sendDesktopNotification(strings.t("title"), strings.t(key))
+    }
+  }
+
+  function checkCliVersionOnce() {
+    if (cliVersionChecked || versionProc.running) return
+    cliVersionChecked = true
+    resetProcessState(versionProc, versionKillTimer)
+    versionProc.command = [root.foundryctlBin, "version", "--json"]
+    versionProc.running = true
+    versionTimeoutTimer.restart()
+  }
+
   function sendDesktopNotification(headline, body) {
     var safeHead = Sanitize.neutralizeMarkup(headline, Sanitize.MAX_TEXT_LEN)
     var safeBody = Sanitize.neutralizeMarkup(body, Sanitize.MAX_TOOLTIP_LEN)
     if (safeHead === "") return
     if (notifyProc.running || notifyFallbackProc.running) return
     pendingNotifyFallbackCmd = ["notify-send", "--app-name=FoundryVTT", "--", safeHead, safeBody]
-    notifyProc.handledExit = false
+    resetProcessState(notifyProc, notifyKillTimer)
     notifyProc.command = [
       "omarchy-notification-send",
       "--app-name", "FoundryVTT",
@@ -372,42 +500,27 @@ BarWidget {
       safeBody
     ]
     notifyProc.running = true
+    notifyTimeoutTimer.restart()
   }
 
   function runNotifyFallback() {
     if (notifyFallbackProc.running || root.pendingNotifyFallbackCmd.length === 0) return
     var cmd = root.pendingNotifyFallbackCmd
     root.pendingNotifyFallbackCmd = []
+    resetProcessState(notifyFallbackProc, notifyFallbackKillTimer)
     notifyFallbackProc.command = cmd
     notifyFallbackProc.running = true
+    notifyFallbackTimeoutTimer.restart()
   }
 
   function launchTerminalCommand(title, cliArgs) {
-    if (terminalProc.running || terminalFallbackProc.running) return
     var tuiCmd = ["omarchy-launch-tui", "--title=" + title, root.foundryctlBin]
-    var fallbackCmd = ["xdg-terminal-exec", root.foundryctlBin]
     for (var i = 0; i < cliArgs.length; i++) {
       tuiCmd.push(cliArgs[i])
-      fallbackCmd.push(cliArgs[i])
     }
-    pendingTerminalFallbackCmd = fallbackCmd
-    terminalProc.handledExit = false
-    terminalProc.command = tuiCmd
-    terminalProc.running = true
-  }
-
-  function runTerminalFallback(fallbackErrDetail) {
-    if (root.pendingTerminalFallbackCmd.length > 0 && !terminalFallbackProc.running) {
-      var cmd = root.pendingTerminalFallbackCmd
-      root.pendingTerminalFallbackCmd = []
-      terminalFallbackProc.handledExit = false
-      terminalFallbackProc.command = cmd
-      terminalFallbackProc.running = true
-      return
-    }
-    if (fallbackErrDetail !== "") {
-      root.setBannerKey("error", "banner.error", { detail: fallbackErrDetail })
-    } else {
+    try {
+      Quickshell.execDetached(tuiCmd)
+    } catch (e) {
       root.setBannerKey("error", "banner.terminalFailed", {})
     }
   }
@@ -460,12 +573,14 @@ BarWidget {
   function resolveCliOnce() {
     if (cliResolved) return
     if (localBinPath !== "" && !probeLocalBinProc.running) {
-      probeLocalBinProc.handledExit = false
+      resetProcessState(probeLocalBinProc, probeKillTimer)
       probeLocalBinProc.command = ["/usr/bin/test", "-x", localBinPath]
       probeLocalBinProc.running = true
+      probeTimeoutTimer.restart()
       return
     }
     cliResolved = true
+    checkCliVersionOnce()
     if (!stateLoaded || overallStatus !== "stopped") {
       refreshStatus(false)
     }
@@ -475,10 +590,11 @@ BarWidget {
     if (statusProc.running) return
     if (manual !== true && root.activeOperation !== "") return
     statusRefreshManual = manual === true
-    statusProc.handledExit = false
+    resetProcessState(statusProc, statusKillTimer)
     statusProc.requestEpoch = root.statusEpoch
     statusProc.command = [root.foundryctlBin, "status", "--json"]
     statusProc.running = true
+    statusTimeoutTimer.restart()
   }
 
   function runCliAction(opName, args, toggleTarget) {
@@ -487,13 +603,15 @@ BarWidget {
     root.statusEpoch += 1
     activeOperation = opName
     pendingToggleTarget = toggleTarget || ""
-    actionProc.handledExit = false
+    resetProcessState(actionProc, actionKillTimer)
     var argv = [root.foundryctlBin]
     for (var i = 0; i < args.length; i++) {
       argv.push(args[i])
     }
     actionProc.command = argv
+    actionTimeoutTimer.interval = actionDeadlineMs(opName)
     actionProc.running = true
+    actionTimeoutTimer.restart()
   }
 
   function toggleServer() {
@@ -574,10 +692,11 @@ BarWidget {
       setBannerKey("warning", "banner.noUrl", {})
       return
     }
-    if (openUrlProc.running) return
-    openUrlProc.handledExit = false
-    openUrlProc.command = ["xdg-open", safeUrl]
-    openUrlProc.running = true
+    try {
+      Quickshell.execDetached(["xdg-open", safeUrl])
+    } catch (e) {
+      setBannerKey("error", "banner.openUrlFailed", {})
+    }
   }
 
   function createBackup() {
@@ -699,6 +818,27 @@ BarWidget {
     resolveCliOnce()
   }
 
+  Component.onDestruction: {
+    probeTimeoutTimer.stop()
+    probeKillTimer.stop()
+    versionTimeoutTimer.stop()
+    versionKillTimer.stop()
+    statusTimeoutTimer.stop()
+    statusKillTimer.stop()
+    actionTimeoutTimer.stop()
+    actionKillTimer.stop()
+    notifyTimeoutTimer.stop()
+    notifyKillTimer.stop()
+    notifyFallbackTimeoutTimer.stop()
+    notifyFallbackKillTimer.stop()
+    if (probeLocalBinProc.running) probeLocalBinProc.running = false
+    if (versionProc.running) versionProc.running = false
+    if (statusProc.running) statusProc.running = false
+    if (actionProc.running) actionProc.running = false
+    if (notifyProc.running) notifyProc.running = false
+    if (notifyFallbackProc.running) notifyFallbackProc.running = false
+  }
+
   Commons.Translations {
     id: strings
     directory: Qt.resolvedUrl("i18n")
@@ -753,22 +893,145 @@ BarWidget {
     onTriggered: root.copyFlashActive = false
   }
 
+  Timer {
+    id: probeTimeoutTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (!probeLocalBinProc.handledExit) {
+        probeLocalBinProc.timedOut = true
+        probeLocalBinProc.handledExit = true
+        root.terminateProcess(probeLocalBinProc, probeKillTimer)
+        if (!root.cliResolved) {
+          root.cliResolved = true
+          root.checkCliVersionOnce()
+          if (!root.stateLoaded || root.overallStatus !== "stopped") {
+            root.refreshStatus(false)
+          }
+        }
+      }
+    }
+  }
+
+  Timer {
+    id: probeKillTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.escalateKill(probeLocalBinProc)
+  }
+
+  Timer {
+    id: versionTimeoutTimer
+    interval: 5000
+    repeat: false
+    onTriggered: root.abortVersionProcess("timedOut")
+  }
+
+  Timer {
+    id: versionKillTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.escalateKill(versionProc)
+  }
+
+  Timer {
+    id: statusTimeoutTimer
+    interval: 10000
+    repeat: false
+    onTriggered: root.abortStatusProcess("timedOut")
+  }
+
+  Timer {
+    id: statusKillTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.escalateKill(statusProc)
+  }
+
+  Timer {
+    id: actionTimeoutTimer
+    interval: 45000
+    repeat: false
+    onTriggered: root.abortActionProcess("timedOut")
+  }
+
+  Timer {
+    id: actionKillTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.escalateKill(actionProc)
+  }
+
+  Timer {
+    id: notifyTimeoutTimer
+    interval: 5000
+    repeat: false
+    onTriggered: {
+      if (!notifyProc.handledExit) {
+        notifyProc.timedOut = true
+        notifyProc.handledExit = true
+        root.pendingNotifyFallbackCmd = []
+        root.terminateProcess(notifyProc, notifyKillTimer)
+      }
+    }
+  }
+
+  Timer {
+    id: notifyKillTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.escalateKill(notifyProc)
+  }
+
+  Timer {
+    id: notifyFallbackTimeoutTimer
+    interval: 5000
+    repeat: false
+    onTriggered: {
+      if (!notifyFallbackProc.handledExit) {
+        notifyFallbackProc.timedOut = true
+        notifyFallbackProc.handledExit = true
+        root.terminateProcess(notifyFallbackProc, notifyFallbackKillTimer)
+      }
+    }
+  }
+
+  Timer {
+    id: notifyFallbackKillTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.escalateKill(notifyFallbackProc)
+  }
+
   Process {
     id: probeLocalBinProc
+    property string _stdoutBuf: ""
+    property string _stderrBuf: ""
+    property bool outputOverflow: false
+    property bool timedOut: false
     property bool handledExit: false
     onExited: function(exitCode) {
+      probeTimeoutTimer.stop()
+      probeKillTimer.stop()
+      if (handledExit || timedOut || outputOverflow) return
       handledExit = true
       root.cliResolved = true
       if (exitCode === 0 && root.localBinPath !== "") {
         root.foundryctlBin = root.localBinPath
       }
+      root.checkCliVersionOnce()
       if (!root.stateLoaded || root.overallStatus !== "stopped") {
         root.refreshStatus(false)
       }
     }
     onRunningChanged: {
-      if (!running && !handledExit && !root.cliResolved) {
+      if (!running) {
+        probeTimeoutTimer.stop()
+        probeKillTimer.stop()
+      }
+      if (!running && !handledExit && !timedOut && !outputOverflow && !root.cliResolved) {
         root.cliResolved = true
+        root.checkCliVersionOnce()
         if (!root.stateLoaded || root.overallStatus !== "stopped") {
           root.refreshStatus(false)
         }
@@ -777,30 +1040,129 @@ BarWidget {
   }
 
   Process {
+    id: versionProc
+    property string _stdoutBuf: ""
+    property string _stderrBuf: ""
+    property bool outputOverflow: false
+    property bool timedOut: false
+    property bool handledExit: false
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.appendBoundedChunk(
+          versionProc,
+          true,
+          chunk,
+          Sanitize.MAX_VERSION_STDOUT_CHARS,
+          versionTimeoutTimer,
+          versionKillTimer,
+          function() { root.abortVersionProcess("outputOverflow") }
+        )
+      }
+    }
+    stderr: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.appendBoundedChunk(
+          versionProc,
+          false,
+          chunk,
+          Sanitize.MAX_STDERR_CHARS,
+          versionTimeoutTimer,
+          versionKillTimer,
+          function() { root.abortVersionProcess("outputOverflow") }
+        )
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      versionTimeoutTimer.stop()
+      versionKillTimer.stop()
+      if (handledExit || timedOut || outputOverflow) return
+      handledExit = true
+      if (exitCode === 0 && exitStatus === 0) {
+        var ver = Sanitize.parseVersionJson(versionProc._stdoutBuf)
+        if (ver !== "") {
+          root.cliVersion = ver
+          root.cliVersionCompatible = Sanitize.isCompatibleCliVersion(ver)
+          if (!root.cliVersionCompatible && root.bannerKey === "" && root.bannerMessage === "") {
+            root.setBannerKey("warning", "banner.cliVersionMismatch", {
+              installed: ver,
+              expected: Sanitize.EXPECTED_CLI_VERSION
+            })
+          }
+        }
+      }
+    }
+    onRunningChanged: {
+      if (!running) {
+        versionTimeoutTimer.stop()
+        versionKillTimer.stop()
+      }
+    }
+  }
+
+  Process {
     id: statusProc
+    property string _stdoutBuf: ""
+    property string _stderrBuf: ""
+    property bool outputOverflow: false
+    property bool timedOut: false
     property bool handledExit: false
     property int requestEpoch: 0
-    stdout: StdioCollector { id: statusStdout; waitForEnd: true }
-    stderr: StdioCollector { id: statusStderr; waitForEnd: true }
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.appendBoundedChunk(
+          statusProc,
+          true,
+          chunk,
+          Sanitize.MAX_STATUS_STDOUT_CHARS,
+          statusTimeoutTimer,
+          statusKillTimer,
+          function() { root.abortStatusProcess("outputOverflow") }
+        )
+      }
+    }
+    stderr: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.appendBoundedChunk(
+          statusProc,
+          false,
+          chunk,
+          Sanitize.MAX_STDERR_CHARS,
+          statusTimeoutTimer,
+          statusKillTimer,
+          function() { root.abortStatusProcess("outputOverflow") }
+        )
+      }
+    }
     onExited: function(exitCode, exitStatus) {
+      statusTimeoutTimer.stop()
+      statusKillTimer.stop()
+      if (handledExit || timedOut || outputOverflow) return
       handledExit = true
       var manual = root.statusRefreshManual
       root.statusRefreshManual = false
       if (exitCode === 0 && exitStatus === 0) {
         if (root.activeOperation === "" && statusProc.requestEpoch === root.statusEpoch) {
-          root.applyStatusText(statusStdout.text)
+          root.applyStatusText(statusProc._stdoutBuf)
         }
       } else if (manual) {
-        if (exitCode === 127 && String(statusStdout.text || "").trim() === "") {
+        if (exitCode === 127 && String(statusProc._stdoutBuf || "").trim() === "") {
           root.setBannerKey("error", "banner.cliMissing", {})
         } else {
-          var detail = Sanitize.sanitizeText(statusStderr.text, Sanitize.MAX_ERROR_LEN) || strings.t("status.error")
+          var detail = Sanitize.sanitizeText(statusProc._stderrBuf, Sanitize.MAX_ERROR_LEN) || strings.t("status.error")
           root.setBannerKey("error", "banner.error", { detail: detail })
         }
       }
     }
     onRunningChanged: {
-      if (!running && !handledExit) {
+      if (!running) {
+        statusTimeoutTimer.stop()
+        statusKillTimer.stop()
+      }
+      if (!running && !handledExit && !timedOut && !outputOverflow) {
         var manual = root.statusRefreshManual
         root.statusRefreshManual = false
         if (manual) {
@@ -812,22 +1174,59 @@ BarWidget {
 
   Process {
     id: actionProc
+    property string _stdoutBuf: ""
+    property string _stderrBuf: ""
+    property bool outputOverflow: false
+    property bool timedOut: false
     property bool handledExit: false
-    stdout: StdioCollector { id: actionStdout; waitForEnd: true }
-    stderr: StdioCollector { id: actionStderr; waitForEnd: true }
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.appendBoundedChunk(
+          actionProc,
+          true,
+          chunk,
+          Sanitize.MAX_ACTION_STDOUT_CHARS,
+          actionTimeoutTimer,
+          actionKillTimer,
+          function() { root.abortActionProcess("outputOverflow") }
+        )
+      }
+    }
+    stderr: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.appendBoundedChunk(
+          actionProc,
+          false,
+          chunk,
+          Sanitize.MAX_STDERR_CHARS,
+          actionTimeoutTimer,
+          actionKillTimer,
+          function() { root.abortActionProcess("outputOverflow") }
+        )
+      }
+    }
     onExited: function(exitCode, exitStatus) {
+      actionTimeoutTimer.stop()
+      actionKillTimer.stop()
+      if (handledExit || timedOut || outputOverflow) return
       handledExit = true
       root.handleActionFinished(
         root.activeOperation,
         root.pendingToggleTarget,
         exitCode,
         exitStatus,
-        actionStdout.text,
-        actionStderr.text
+        actionProc._stdoutBuf,
+        actionProc._stderrBuf
       )
     }
     onRunningChanged: {
-      if (!running && !handledExit && root.activeOperation !== "") {
+      if (!running) {
+        actionTimeoutTimer.stop()
+        actionKillTimer.stop()
+      }
+      if (!running && !handledExit && !timedOut && !outputOverflow && root.activeOperation !== "") {
         var wasCopy = root.activeOperation === "copy"
         var fromTray = root.copyTriggeredFromTray
         root.activeOperation = ""
@@ -842,73 +1241,16 @@ BarWidget {
   }
 
   Process {
-    id: openUrlProc
-    property bool handledExit: false
-    stderr: StdioCollector { id: openUrlStderr; waitForEnd: true }
-    onExited: function(exitCode, exitStatus) {
-      handledExit = true
-      if (exitCode !== 0 || exitStatus !== 0) {
-        var detail = Sanitize.sanitizeText(openUrlStderr.text, Sanitize.MAX_ERROR_LEN)
-        if (detail === "") {
-          root.setBannerKey("error", "banner.openUrlFailed", {})
-        } else {
-          root.setBannerKey("error", "banner.error", { detail: detail })
-        }
-      }
-    }
-    onRunningChanged: {
-      if (!running && !handledExit) {
-        root.setBannerKey("error", "banner.openUrlFailed", {})
-      }
-    }
-  }
-
-  Process {
-    id: terminalProc
-    property bool handledExit: false
-    stderr: StdioCollector { id: terminalStderr; waitForEnd: true }
-    onExited: function(exitCode, exitStatus) {
-      handledExit = true
-      if (exitCode !== 0 || exitStatus !== 0) {
-        var detail = Sanitize.sanitizeText(terminalStderr.text, Sanitize.MAX_ERROR_LEN)
-        root.runTerminalFallback(detail)
-      } else {
-        root.pendingTerminalFallbackCmd = []
-      }
-    }
-    onRunningChanged: {
-      if (!running && !handledExit) {
-        root.runTerminalFallback("")
-      }
-    }
-  }
-
-  Process {
-    id: terminalFallbackProc
-    property bool handledExit: false
-    stderr: StdioCollector { id: terminalFallbackStderr; waitForEnd: true }
-    onExited: function(exitCode, exitStatus) {
-      handledExit = true
-      if (exitCode !== 0 || exitStatus !== 0) {
-        var detail = Sanitize.sanitizeText(terminalFallbackStderr.text, Sanitize.MAX_ERROR_LEN)
-        if (detail === "") {
-          root.setBannerKey("error", "banner.terminalFailed", {})
-        } else {
-          root.setBannerKey("error", "banner.error", { detail: detail })
-        }
-      }
-    }
-    onRunningChanged: {
-      if (!running && !handledExit) {
-        root.setBannerKey("error", "banner.terminalFailed", {})
-      }
-    }
-  }
-
-  Process {
     id: notifyProc
+    property string _stdoutBuf: ""
+    property string _stderrBuf: ""
+    property bool outputOverflow: false
+    property bool timedOut: false
     property bool handledExit: false
     onExited: function(exitCode, exitStatus) {
+      notifyTimeoutTimer.stop()
+      notifyKillTimer.stop()
+      if (handledExit || timedOut || outputOverflow) return
       handledExit = true
       if (exitCode !== 0 || exitStatus !== 0) {
         root.runNotifyFallback()
@@ -917,7 +1259,11 @@ BarWidget {
       }
     }
     onRunningChanged: {
-      if (!running && !handledExit) {
+      if (!running) {
+        notifyTimeoutTimer.stop()
+        notifyKillTimer.stop()
+      }
+      if (!running && !handledExit && !timedOut && !outputOverflow) {
         root.runNotifyFallback()
       }
     }
@@ -925,6 +1271,22 @@ BarWidget {
 
   Process {
     id: notifyFallbackProc
+    property string _stdoutBuf: ""
+    property string _stderrBuf: ""
+    property bool outputOverflow: false
+    property bool timedOut: false
+    property bool handledExit: false
+    onExited: function() {
+      notifyFallbackTimeoutTimer.stop()
+      notifyFallbackKillTimer.stop()
+      handledExit = true
+    }
+    onRunningChanged: {
+      if (!running) {
+        notifyFallbackTimeoutTimer.stop()
+        notifyFallbackKillTimer.stop()
+      }
+    }
   }
 
   WidgetButton {

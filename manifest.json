@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "anansi.foundryctl",
   "name": "FoundryVTT Control",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "anansi",
   "license": "MIT",
   "description": "Control a local rootless Podman FoundryVTT server from the Omarchy bar. Start, stop, or restart with 2-click session safety, monitor active players and memory pressure, copy player invite links or open Foundry locally, trigger backups, toggle the watchdog, and view structured Gemini diagnostics in en, pt-BR, and da.",

@@ -127,6 +127,9 @@
   "banner.backupCreated": "Session backup created",
   "banner.backupCreatedId": "Backup created: %1",
   "banner.cliMissing": "foundryctl CLI not found",
+  "banner.cliVersionMismatch": "foundryctl %1 detected (reviewed: %2)",
+  "banner.timedOut": "Command timed out",
+  "banner.outputTooLarge": "Command output exceeded size limit",
   "banner.error": "Error: %1",
   "notify.urlCopiedDetail": "Invite URL copied: %1"
 }

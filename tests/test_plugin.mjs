@@ -595,13 +595,74 @@ test("i18n catalogs have exact key parity, placeholder parity, and valid plural 
   }
 })
 
-test("manifest.json conforms to Omarchy plugin schema at version 1.2.0", () => {
+test("Sanitize exports expected CLI pin and live output cap constants", () => {
+  assert.equal(Sanitize.EXPECTED_CLI_VERSION, "0.2.0")
+  assert.equal(Sanitize.EXPECTED_CLI_COMMIT, "db57cac38081c00636dcee4aae9d8fdf7840f48e")
+  assert.equal(Sanitize.MAX_STATUS_STDOUT_CHARS, 32768)
+  assert.equal(Sanitize.MAX_ACTION_STDOUT_CHARS, 65536)
+  assert.equal(Sanitize.MAX_VERSION_STDOUT_CHARS, 4096)
+  assert.equal(Sanitize.MAX_STDERR_CHARS, 4096)
+})
+
+test("parseVersionJson parses bounded foundryctl version --json and rejects oversized or malformed payloads", () => {
+  assert.equal(
+    Sanitize.parseVersionJson(JSON.stringify({ foundryctl: "0.2.0", python: "3.14.10", podman: "podman version 6.2.1" })),
+    "0.2.0"
+  )
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": "0.1.9"}'), "0.1.9")
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": "0.2.3-rc.1+build.4"}'), "0.2.3-rc.1+build.4")
+  assert.equal(Sanitize.parseVersionJson(""), "")
+  assert.equal(Sanitize.parseVersionJson(null), "")
+  assert.equal(Sanitize.parseVersionJson("[]"), "")
+  assert.equal(Sanitize.parseVersionJson("{}"), "")
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": 2}'), "")
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": "v0.2.0"}'), "")
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": "0.2"}'), "")
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": "0.2.0<script>"}'), "")
+  assert.equal(Sanitize.parseVersionJson('{"foundryctl": "0.2.0\\u0007"}'), "")
+  assert.equal(
+    Sanitize.parseVersionJson(JSON.stringify({ foundryctl: "0.2.0", pad: "x".repeat(4100) })),
+    ""
+  )
+})
+
+test("isCompatibleCliVersion accepts 0.2.x semver only and rejects older, newer, or non-semver values", () => {
+  assert.equal(Sanitize.isCompatibleCliVersion("0.2.0"), true)
+  assert.equal(Sanitize.isCompatibleCliVersion("0.2.1"), true)
+  assert.equal(Sanitize.isCompatibleCliVersion("0.2.99"), true)
+  assert.equal(Sanitize.isCompatibleCliVersion("0.2.0-rc.1"), true)
+  assert.equal(Sanitize.isCompatibleCliVersion("0.2.0+local"), true)
+
+  const incompatible = [
+    "",
+    null,
+    undefined,
+    2,
+    "0.1.0",
+    "0.1.9",
+    "0.3.0",
+    "1.0.0",
+    "1.2.0",
+    "0.2",
+    "v0.2.0",
+    "00.2.0",
+    "0.02.0",
+    "0.2.0.dev1",
+    "0.2.0<img src=x>",
+    "not-a-version"
+  ]
+  for (const ver of incompatible) {
+    assert.equal(Sanitize.isCompatibleCliVersion(ver), false, `Expected incompatible version: ${String(ver)}`)
+  }
+})
+
+test("manifest.json conforms to Omarchy plugin schema at version 1.2.1", () => {
   const manifestPath = path.join(PLUGIN_DIR, "manifest.json")
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
   assert.equal(manifest.schemaVersion, 1)
   assert.equal(manifest.id, "anansi.foundryctl")
   assert.equal(manifest.name, "FoundryVTT Control")
-  assert.equal(manifest.version, "1.2.0")
+  assert.equal(manifest.version, "1.2.1")
   assert.ok(Array.isArray(manifest.kinds) && manifest.kinds.includes("bar-widget"))
   assert.equal(manifest.entryPoints.barWidget, "BarWidget.qml")
   assert.equal(manifest.barWidget.defaultSection, "tray")
@@ -645,7 +706,8 @@ test("QML files follow Omarchy UI safety, command hygiene, polling, RTL, and gua
   assert.match(barWidgetQml, /statusEpoch/, "Should guard statusProc results with a monotonic statusEpoch")
   assert.match(barWidgetQml, /statusProc\.requestEpoch === root\.statusEpoch/, "Should discard stale statusProc results")
   assert.match(barWidgetQml, /onOverallStatusChanged:\s*clearPendingConfirm\(\)/, "Should disarm confirmation on external status transitions")
-  assert.match(barWidgetQml, /id:\s*terminalFallbackProc/, "Should use a dedicated fallback Process for terminal launch")
+  assert.match(barWidgetQml, /Quickshell\.execDetached\(\["xdg-open",\s*safeUrl\]\)/, "Should launch browser URL detached via Quickshell.execDetached argv array")
+  assert.match(barWidgetQml, /Quickshell\.execDetached\(tuiCmd\)/, "Should launch interactive terminal detached via Quickshell.execDetached argv array")
   assert.match(barWidgetQml, /id:\s*notifyFallbackProc/, "Should use a dedicated fallback Process for desktop notifications")
   assert.equal(/stateFile\.reload\(\)/.test(barWidgetQml), false, "Should rely on FileView watchChanges without redundant stateFile.reload() double-triggers")
 
@@ -658,7 +720,7 @@ test("QML files follow Omarchy UI safety, command hygiene, polling, RTL, and gua
   assert.match(barWidgetQml, /copyFlashTimer/, "Should flash bar glyph/accent on tray copy")
   assert.match(barWidgetQml, /omarchy-notification-send/, "Should notify on closed-popup tray copy")
   assert.match(barWidgetQml, /notify-send/, "Should include notify-send fallback")
-  assert.match(barWidgetQml, /openUrlProc[\s\S]*onExited:/, "Should handle openUrlProc non-zero exit")
+  assert.equal(/\b(openUrlProc|terminalProc|terminalFallbackProc)\b/.test(barWidgetQml), false, "Interactive browser/terminal launchers must not be managed Process timers killed on timeout/destruction")
 
   // RTL alignment mirroring & keyboard navigation
   assert.match(barWidgetQml, /Commons\.I18n\.rightToLeft\s*\?\s*Text\.AlignRight\s*:\s*Text\.AlignLeft/)
@@ -682,4 +744,57 @@ test("QML files follow Omarchy UI safety, command hygiene, polling, RTL, and gua
     false,
     "Must not shadow built-in QML Item properties"
   )
+
+  // Live bounded SplitParser streaming (zero StdioCollector) & hard process deadlines
+  assert.equal(/\bStdioCollector\b/.test(barWidgetQml), false, "BarWidget.qml must have 0 StdioCollector usages")
+  assert.match(barWidgetQml, /SplitParser\s*\{[\s\S]*splitMarker:\s*""/, "Must use SplitParser with splitMarker: \"\"")
+  assert.match(
+    barWidgetQml,
+    /if\s*\(!proc\s*\|\|\s*proc\.outputOverflow\s*\|\|\s*proc\.timedOut\s*\|\|\s*proc\.handledExit\)\s*return/,
+    "appendBoundedChunk must drop chunks after overflow, timeout, or handledExit"
+  )
+  assert.match(barWidgetQml, /current\.length\s*\+\s*s\.length\s*>\s*maxChars/, "Must enforce live char cap before buffering")
+  assert.match(barWidgetQml, /Sanitize\.MAX_STATUS_STDOUT_CHARS/, "statusProc stdout must use MAX_STATUS_STDOUT_CHARS")
+  assert.match(barWidgetQml, /Sanitize\.MAX_ACTION_STDOUT_CHARS/, "actionProc stdout must use MAX_ACTION_STDOUT_CHARS")
+  assert.match(barWidgetQml, /Sanitize\.MAX_VERSION_STDOUT_CHARS/, "versionProc stdout must use MAX_VERSION_STDOUT_CHARS")
+  assert.match(barWidgetQml, /Sanitize\.MAX_STDERR_CHARS/, "stderr streams must use MAX_STDERR_CHARS")
+  assert.match(barWidgetQml, /id:\s*probeTimeoutTimer/, "probeLocalBinProc must have probeTimeoutTimer")
+  assert.match(barWidgetQml, /id:\s*versionTimeoutTimer/, "versionProc must have versionTimeoutTimer")
+  assert.match(barWidgetQml, /id:\s*statusTimeoutTimer/, "statusProc must have statusTimeoutTimer")
+  assert.match(barWidgetQml, /id:\s*actionTimeoutTimer/, "actionProc must have actionTimeoutTimer")
+  assert.match(barWidgetQml, /id:\s*notifyTimeoutTimer/, "notifyProc must have notifyTimeoutTimer")
+  assert.match(barWidgetQml, /id:\s*notifyFallbackTimeoutTimer/, "notifyFallbackProc must have notifyFallbackTimeoutTimer")
+  const termFnMatch = barWidgetQml.match(/function\s+terminateProcess\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/)
+  assert.ok(termFnMatch, "Must define terminateProcess(proc, killTimer)")
+  assert.match(termFnMatch[0], /proc\.signal\(15\)/, "terminateProcess must send SIGTERM (15)")
+  assert.match(termFnMatch[0], /killTimer\.restart\(\)/, "terminateProcess must arm killTimer")
+  assert.equal(/proc\.running\s*=\s*false/.test(termFnMatch[0]), false, "terminateProcess must not set proc.running = false before SIGKILL escalation")
+  const escFnMatch = barWidgetQml.match(/function\s+escalateKill\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/)
+  assert.ok(escFnMatch, "Must define escalateKill(proc)")
+  assert.match(escFnMatch[0], /proc\.signal\(9\)/, "escalateKill must send SIGKILL (9)")
+  assert.match(escFnMatch[0], /proc\.running\s*=\s*false/, "escalateKill must detach proc.running = false after SIGKILL")
+  assert.match(barWidgetQml, /id:\s*versionProc/, "Must define versionProc for startup CLI version check")
+  assert.match(barWidgetQml, /"version",\s*"--json"/, "versionProc must invoke foundryctl version --json")
+  assert.match(barWidgetQml, /Sanitize\.parseVersionJson\(/, "versionProc must parse version via Sanitize.parseVersionJson")
+  assert.match(barWidgetQml, /Sanitize\.isCompatibleCliVersion\(/, "versionProc must check compatibility via Sanitize.isCompatibleCliVersion")
+  assert.match(barWidgetQml, /banner\.cliVersionMismatch/, "Must surface non-destructive banner.cliVersionMismatch")
+  assert.match(barWidgetQml, /banner\.timedOut/, "Must surface banner.timedOut on process deadline")
+  assert.match(barWidgetQml, /banner\.outputTooLarge/, "Must surface banner.outputTooLarge on output cap overflow")
+})
+
+test("README.md documents pinned reviewed foundryctl v0.2.0 release, commit SHA, and wheel SHA-256", () => {
+  const readme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8")
+  assert.match(readme, /v0\.2\.0/, "README.md must reference reviewed release v0.2.0")
+  assert.match(
+    readme,
+    /db57cac38081c00636dcee4aae9d8fdf7840f48e/,
+    "README.md must pin exact 40-char commit SHA for v0.2.0"
+  )
+  assert.match(
+    readme,
+    /48756c689a5b812dace63be8668333dcbabe22ae4babf3de7d28a1dcb76af9e8/,
+    "README.md must include wheel SHA-256 checksum"
+  )
+  assert.match(readme, /sha256sum -c -/, "README.md must include copy-pasteable sha256sum verification")
+  assert.match(readme, /SHA256SUMS/, "README.md must reference SHA256SUMS release asset")
 })

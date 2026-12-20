@@ -133,6 +133,9 @@
   "banner.backupCreated": "Backup de sessão criado",
   "banner.backupCreatedId": "Backup criado: %1",
   "banner.cliMissing": "CLI foundryctl não encontrado",
+  "banner.cliVersionMismatch": "foundryctl %1 detectado (revisado: %2)",
+  "banner.timedOut": "Tempo limite do comando excedido",
+  "banner.outputTooLarge": "A saída do comando excedeu o limite de tamanho",
   "banner.error": "Erro: %1",
   "notify.urlCopiedDetail": "URL de convite copiada: %1"
 }

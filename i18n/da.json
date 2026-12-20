@@ -127,6 +127,9 @@
   "banner.backupCreated": "Sessionssikkerhedskopi oprettet",
   "banner.backupCreatedId": "Sikkerhedskopi oprettet: %1",
   "banner.cliMissing": "foundryctl CLI ikke fundet",
+  "banner.cliVersionMismatch": "foundryctl %1 fundet (gennemgået: %2)",
+  "banner.timedOut": "Kommandoen fik timeout",
+  "banner.outputTooLarge": "Kommandooutput overskred størrelsesgrænsen",
   "banner.error": "Fejl: %1",
   "notify.urlCopiedDetail": "Invitations-URL kopieret: %1"
 }

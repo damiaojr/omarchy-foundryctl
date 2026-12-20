@@ -4,7 +4,7 @@
 [![Docs](https://img.shields.io/badge/foundryctl%20Docs-GitHub%20Pages-673ab7.svg)](https://damiaojr.github.io/foundryctl/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](LICENSE)
 
-An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`, **v1.2.0**) for monitoring and controlling a local rootless Podman FoundryVTT server, Cloudflare Tunnel, watchdog daemon, and Gemini operator agent via [`foundryctl`](https://github.com/damiaojr/foundryctl).
+An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`, **v1.2.1**) for monitoring and controlling a local rootless Podman FoundryVTT server, Cloudflare Tunnel, watchdog daemon, and Gemini operator agent via [`foundryctl`](https://github.com/damiaojr/foundryctl).
 
 [Install](#install) · [Controls](#controls--interactions) · [foundryctl Docs](https://damiaojr.github.io/foundryctl/) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
@@ -25,8 +25,25 @@ An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`,
 
 ## Prerequisites
 
-- [`foundryctl`](https://github.com/damiaojr/foundryctl) installed on the host (available on `PATH` or at `~/.local/bin/foundryctl`). See the [`foundryctl` documentation](https://damiaojr.github.io/foundryctl/) for full CLI setup.
-  - Verify your installed version with `foundryctl version`. For reproducible setups, install from a reviewed tag or pinned commit in [`damiaojr/foundryctl`](https://github.com/damiaojr/foundryctl) (for example `git -C <path-to-foundryctl> rev-parse HEAD`).
+- Reviewed [`foundryctl` `v0.2.0`](https://github.com/damiaojr/foundryctl/releases/tag/v0.2.0) (commit `db57cac38081c00636dcee4aae9d8fdf7840f48e`) installed on the host (available on `PATH` or at `~/.local/bin/foundryctl`). See the [`foundryctl` documentation](https://damiaojr.github.io/foundryctl/) for full CLI setup.
+  - **Option A (recommended — verified wheel from `v0.2.0` release):**
+
+    ```bash
+    curl -fLO https://github.com/damiaojr/foundryctl/releases/download/v0.2.0/foundryctl-0.2.0-py3-none-any.whl
+    printf '%s  foundryctl-0.2.0-py3-none-any.whl\n' '48756c689a5b812dace63be8668333dcbabe22ae4babf3de7d28a1dcb76af9e8' | sha256sum -c -
+    uv tool install ./foundryctl-0.2.0-py3-none-any.whl
+    foundryctl version --json
+    ```
+
+  - **Option B (from pinned git commit for tag `v0.2.0`):**
+
+    ```bash
+    uv tool install "git+https://github.com/damiaojr/foundryctl.git@db57cac38081c00636dcee4aae9d8fdf7840f48e"
+    foundryctl version --json
+    ```
+
+  - Release checksums for both the wheel (`48756c689a5b812dace63be8668333dcbabe22ae4babf3de7d28a1dcb76af9e8`) and source distribution (`dd95172fecb7cb47c7cbd60855dcb2627800631119b15cf19654f8ba1c083fb4`) are published in the `SHA256SUMS` asset on the [`v0.2.0` GitHub Release](https://github.com/damiaojr/foundryctl/releases/tag/v0.2.0).
+  - On startup, the plugin runs `foundryctl version --json` once and shows a non-destructive warning banner if the installed CLI falls outside the reviewed `0.2.x` series.
 - Omarchy shell with Nerd Font icon glyphs (`md-` Material Design set).
 
 ## Install
@@ -82,7 +99,8 @@ omarchy bar put anansi.foundryctl --section tray
 - **Markup neutralization**: All dynamic text passed to Omarchy-owned AutoText sinks (`tooltipText`, `PanelToolTip`, desktop notifications) is stripped of C0/C1 control characters and Unicode bidi overrides, neutralized against `<`, `>`, and `&`, and bounded in length via `Sanitize.js`.
 - **Single-pass templating**: `Sanitize.formatTemplate()` substitutes `%1`, `%2`, … in a single pass so dynamic values containing `%1`/`%2` are never re-interpolated.
 - **Strict URL allowlist**: `Sanitize.sanitizeUrl()` accepts only `https://...`, `http://127.0.0.1...`, and `http://localhost...` URLs (≤ 256 chars) with no whitespace, control characters, userinfo, or markup before passing to `xdg-open`.
-- **Argv-only execution**: Every external process runs through Quickshell `Process` with explicit argv arrays — never `sh -c` or string interpolation.
+- **Argv-only execution**: Every external command runs through Quickshell `Process` or `Quickshell.execDetached` with explicit argv arrays — never `sh -c` or string interpolation. Interactive browser (`xdg-open`) and terminal (`omarchy-launch-tui`) launches run detached so user sessions are never interrupted by widget reloads.
+- **Bounded streaming & process deadlines**: Every non-interactive CLI and notification `Process` uses streaming `SplitParser` (`splitMarker: ""`) with live character caps enforced *before* buffering (32 KiB status stdout, 64 KiB action stdout, 4 KiB version stdout, 4 KiB stderr) and end-to-end deadline timers with `SIGTERM` → 2s `SIGKILL` escalation so hung or noisy subprocesses can never starve or OOM `omarchy-shell`.
 
 ## Removal
 

@@ -4,12 +4,17 @@ All notable changes to `omarchy-foundryctl` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), derived from repository git history.
 
-## [Unreleased]
+## [1.2.1] - 2026-12-20
 
 ### Added
-- `CHANGELOG.md`, README badges, `foundryctl version` verification/pinning guidance, and troubleshooting section.
+- Startup `foundryctl version --json` check (`versionProc`, bounded to 4 KiB / 5s) with `Sanitize.parseVersionJson()` and `Sanitize.isCompatibleCliVersion()` (`0.2.x`) and a non-destructive `banner.cliVersionMismatch` warning banner.
+- Localized timeout (`banner.timedOut`), output-limit (`banner.outputTooLarge`), and CLI version mismatch (`banner.cliVersionMismatch`) messages across `en`, `pt-BR`, and `da`.
+- `CHANGELOG.md`, README badges, exact pinned `foundryctl v0.2.0` wheel/SHA-256 and commit-SHA install instructions, and troubleshooting section.
 
-### Changed
+### Security
+- Replaced all `StdioCollector` instances in `BarWidget.qml` with streaming `SplitParser` (`splitMarker: ""`) enforcing live character caps *before* buffering (32 KiB status stdout, 64 KiB action stdout, 4 KiB version stdout, 4 KiB stderr).
+- Added hard end-to-end deadline timers on every non-interactive CLI and notification `Process` (`3s` CLI probe, `5s` version check & desktop notifications, `10s` status refresh, and op-aware `15s`/`45s`/`95s` CLI actions) with `SIGTERM` (`signal(15)`) → 2s `SIGKILL` (`signal(9)`) escalation that cleanly unblocks widget state on timeout or overflow.
+- Switched interactive browser (`xdg-open`) and terminal (`omarchy-launch-tui`) launches to `Quickshell.execDetached(...)` argv arrays so interactive user windows are never killed by deadline timers or plugin reload/teardown.
 - Added top-level `permissions: contents: read` to `.github/workflows/ci.yml`.
 - Added MIT license metadata and marketplace description to `manifest.json` (`4e8af13`, 2026-12-19).
 

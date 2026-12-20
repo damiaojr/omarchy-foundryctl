@@ -1,5 +1,12 @@
 .pragma library
 
+var EXPECTED_CLI_VERSION = "0.2.0"
+var EXPECTED_CLI_COMMIT = "db57cac38081c00636dcee4aae9d8fdf7840f48e"
+var MAX_STATUS_STDOUT_CHARS = 32768
+var MAX_ACTION_STDOUT_CHARS = 65536
+var MAX_VERSION_STDOUT_CHARS = 4096
+var MAX_STDERR_CHARS = 4096
+
 var MAX_JSON_BYTES = 65536
 var MAX_TEXT_LEN = 160
 var MAX_TOOLTIP_LEN = 220
@@ -15,6 +22,7 @@ var CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g
 var HAS_UNSAFE_URL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\s<>"'`\\]/
 var SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 var SAFE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
+var SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
 var HTTPS_URL_RE = /^https:\/\/([A-Za-z0-9.-]+)(?::(\d{1,5}))?(?:\/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?$/
 var LOCAL_HTTP_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?:\/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?$/
@@ -302,6 +310,28 @@ function safeParseObject(rawText) {
 
 function isPlainObject(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val)
+}
+
+function parseVersionJson(rawText) {
+  if (typeof rawText !== "string") return ""
+  if (rawText.length === 0 || rawText.length > MAX_VERSION_STDOUT_CHARS) return ""
+  var obj = safeParseObject(rawText)
+  if (!obj || typeof obj.foundryctl !== "string") return ""
+  var ver = obj.foundryctl.trim()
+  if (ver.length === 0 || ver.length > 64) return ""
+  if (!SEMVER_RE.test(ver)) return ""
+  return ver
+}
+
+function isCompatibleCliVersion(versionStr) {
+  if (typeof versionStr !== "string") return false
+  var ver = versionStr.trim()
+  if (ver.length === 0 || ver.length > 64) return false
+  var m = SEMVER_RE.exec(ver)
+  if (!m) return false
+  var major = Number(m[1])
+  var minor = Number(m[2])
+  return major === 0 && minor === 2
 }
 
 function parseStatusJson(rawText) {

@@ -155,6 +155,25 @@ describe("CLI <-> QML live subprocess contract (isolated temp XDG)", () => {
     }
   })
 
+  test("version --json emits bounded semver JSON accepted by Sanitize.parseVersionJson() and isCompatibleCliVersion()", { skip: CLI_SKIP }, () => {
+    const res = runFoundryctl(["version", "--json"], ctx.env)
+    assert.equal(res.status, 0, `version --json failed: ${res.stderr || res.stdout}`)
+    assert.ok(
+      res.stdout.length > 0 && res.stdout.length <= Sanitize.MAX_VERSION_STDOUT_CHARS,
+      `Expected version --json output <= ${Sanitize.MAX_VERSION_STDOUT_CHARS} chars, got ${res.stdout.length}`
+    )
+
+    const raw = JSON.parse(res.stdout)
+    assert.equal(typeof raw.foundryctl, "string")
+    const parsedVersion = Sanitize.parseVersionJson(res.stdout)
+    assert.equal(parsedVersion, raw.foundryctl.trim())
+    assert.equal(
+      Sanitize.isCompatibleCliVersion(parsedVersion),
+      true,
+      `Installed foundryctl ${parsedVersion} must be compatible with expected 0.2.x series`
+    )
+  })
+
   test("init --json initializes isolated XDG dirs and emits action-compatible JSON", { skip: CLI_SKIP }, () => {
     const res = runFoundryctl(["init", "--json"], ctx.env)
     assert.equal(res.status, 0, `init --json failed: ${res.stderr || res.stdout}`)
