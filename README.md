@@ -1,6 +1,12 @@
 # Omarchy FoundryVTT Control
 
+[![CI](https://github.com/damiaojr/omarchy-foundryctl/actions/workflows/ci.yml/badge.svg)](https://github.com/damiaojr/omarchy-foundryctl/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/foundryctl%20Docs-GitHub%20Pages-673ab7.svg)](https://damiaojr.github.io/foundryctl/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](LICENSE)
+
 An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`, **v1.2.0**) for monitoring and controlling a local rootless Podman FoundryVTT server, Cloudflare Tunnel, watchdog daemon, and Gemini operator agent via [`foundryctl`](https://github.com/damiaojr/foundryctl).
+
+[Install](#install) · [Controls](#controls--interactions) · [foundryctl Docs](https://damiaojr.github.io/foundryctl/) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 ![FoundryVTT Control Popup](preview.png)
 
@@ -19,7 +25,8 @@ An [Omarchy](https://omarchy.org/) shell bar widget plugin (`anansi.foundryctl`,
 
 ## Prerequisites
 
-- [`foundryctl`](https://github.com/damiaojr/foundryctl) installed on the host (available on `PATH` or at `~/.local/bin/foundryctl`).
+- [`foundryctl`](https://github.com/damiaojr/foundryctl) installed on the host (available on `PATH` or at `~/.local/bin/foundryctl`). See the [`foundryctl` documentation](https://damiaojr.github.io/foundryctl/) for full CLI setup.
+  - Verify your installed version with `foundryctl version`. For reproducible setups, install from a reviewed tag or pinned commit in [`damiaojr/foundryctl`](https://github.com/damiaojr/foundryctl) (for example `git -C <path-to-foundryctl> rev-parse HEAD`).
 - Omarchy shell with Nerd Font icon glyphs (`md-` Material Design set).
 
 ## Install
@@ -100,6 +107,17 @@ bash -n install-plugin.sh uninstall-plugin.sh
 ```
 
 Contract tests run against an isolated temporary XDG environment (never touching live user FoundryVTT data or containers) and automatically verify 1:1 snake_case ↔ camelCase schema alignment and Literal enum parity with `foundryctl` when available on the host.
+
+## Troubleshooting
+
+- **`foundryctl` not found** — The widget looks for `foundryctl` on `PATH` and falls back to `~/.local/bin/foundryctl`. Check with `command -v foundryctl` and `foundryctl version`.
+- **Stale or missing status updates** — Quickshell `FileView` watches `$XDG_STATE_HOME/foundryctl/state.json` (default `~/.local/state/foundryctl/state.json`). Confirm the file is present and readable, or trigger a live refresh with `foundryctl status --json`.
+- **Widget not updating after install or upgrade** — Reload the Omarchy shell with `omarchy-restart-shell` and re-open the popup.
+- **Server, tunnel, or backup issues** — Refer to the [`foundryctl` documentation](https://damiaojr.github.io/foundryctl/) for `foundryctl doctor`, logs, and recovery commands.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
